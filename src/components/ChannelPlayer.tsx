@@ -8,8 +8,22 @@ type Engine = "hls" | "dash" | "mpegts" | "native";
 
 const ENGINE_ORDER: Engine[] = ["hls", "dash", "mpegts", "native"];
 
-function proxyUrl(url: string) {
-  return `/api/public/stream?url=${encodeURIComponent(url)}`;
+export type StalkerProxyAuth = {
+  mac: string;
+  token?: string;
+  sn?: string;
+  origin?: string;
+};
+
+function proxyUrl(url: string, stalkerProxy?: StalkerProxyAuth | null) {
+  const params = new URLSearchParams({ url });
+  if (stalkerProxy?.mac) {
+    params.set("mac", stalkerProxy.mac);
+    if (stalkerProxy.token) params.set("token", stalkerProxy.token);
+    if (stalkerProxy.sn) params.set("sn", stalkerProxy.sn);
+    if (stalkerProxy.origin) params.set("origin", stalkerProxy.origin);
+  }
+  return `/api/public/stream?${params.toString()}`;
 }
 
 /** Formats that the browser can play natively without extra libraries. */
@@ -34,10 +48,12 @@ export function ChannelPlayer({
   channel,
   onClose,
   kind,
+  stalkerProxy,
 }: {
   channel: Channel;
   onClose: () => void;
   kind?: "live" | "movie";
+  stalkerProxy?: StalkerProxyAuth | null;
 }) {
   const isVod = kind === "movie";
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -69,7 +85,7 @@ export function ChannelPlayer({
     if (!video) return;
     let disposed = false;
     let destroy: (() => void) | undefined;
-    const src = direct ? channel.url : proxyUrl(channel.url);
+    const src = direct ? channel.url : proxyUrl(channel.url, stalkerProxy);
 
     const fallback = (reason: string) => {
       if (disposed) return;
@@ -239,7 +255,7 @@ export function ChannelPlayer({
         /* ignore */
       }
     };
-  }, [channel.url, engine, direct, attempt, isVod]);
+  }, [channel.url, engine, direct, attempt, isVod, stalkerProxy]);
 
   /**
    * When the playhead is within PRELOAD_LEAD of the end of a VOD, make sure the

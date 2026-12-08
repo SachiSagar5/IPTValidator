@@ -9,6 +9,12 @@ export type Channel = {
   kind?: "live" | "movie" | "series";
   series?: string;
   season?: number;
+  stalkerCmd?: string;
+  stalkerType?: "itv" | "vod" | "series";
+  stalkerMovieId?: string;
+  stalkerHasFiles?: boolean;
+  stalkerSeriesEpisode?: number;
+  requiresCreateLink?: boolean;
 };
 
 import type { SeriesItem, SeriesSeason, VodItem } from "./panel.functions";

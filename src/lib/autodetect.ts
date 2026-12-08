@@ -6,6 +6,8 @@
  * to and pull out the fields that tab needs.
  */
 
+import { normalizeStalkerMacAddress } from "./stalker";
+
 export type DetectedCredential =
   | { type: "m3u"; urls: string[] }
   | { type: "xtream"; server: string; username: string; password: string }
@@ -16,6 +18,8 @@ export type DetectedCredential =
       serial?: string;
       deviceId1?: string;
       deviceId2?: string;
+      username?: string;
+      password?: string;
     };
 
 export type DetectResult =
@@ -47,7 +51,7 @@ function extractUrls(text: string): string[] {
  */
 function extractField(text: string, labels: string): string {
   const stop =
-    "(?=[\\r\\n]|\\s+(?:username|user|login|password|pass|pwd|server|portal|host|domain|url|mac|serial|device[ _-]?id)\\b|$)";
+    "(?=[\\r\\n]|\\s+(?:username|user|login|password|pass|pwd|server|portal|host|domain|url|mac|serial|sn|device[ _-]?id)\\b|$)";
   const re = new RegExp(`(?:^|[\\s;,.])(?:${labels})[ \\t]*[:=][ \\t]*([^\\r\\n]*?)${stop}`, "i");
   return re.exec(text)?.[1]?.trim() ?? "";
 }
@@ -61,6 +65,24 @@ function normalizeServer(raw: string): string {
   const withScheme = /^https?:\/\//i.test(value) ? value : `http://${value}`;
   try {
     return new URL(withScheme).origin;
+  } catch {
+    return value.replace(/\/+$/, "");
+  }
+}
+
+/** Normalise a Stalker portal URL while preserving its path (/c, /stalker_portal/c, /portal.php, etc.). */
+function normalizeStalkerServer(raw: string): string {
+  let value = (raw ?? "").trim();
+  if (!value) return "";
+  const embedded = value.match(/https?:\/\/[^\s"'<>]+/i);
+  if (embedded) value = embedded[0];
+  const withScheme = /^https?:\/\//i.test(value) ? value : `http://${value}`;
+  try {
+    const u = new URL(withScheme);
+    u.search = "";
+    u.hash = "";
+    const pathname = u.pathname.replace(/\/+$/, "");
+    return `${u.origin}${pathname}`;
   } catch {
     return value.replace(/\/+$/, "");
   }
@@ -121,11 +143,12 @@ export function detectCredential(rawInput: string): DetectResult {
   }
 
   const urls = extractUrls(input);
-  const mac = (MAC_RE.exec(input)?.[0] ?? "").toUpperCase();
+  const rawMac = MAC_RE.exec(input)?.[0] ?? "";
+  const mac = normalizeStalkerMacAddress(rawMac) ?? "";
   const labeledUser = extractField(input, "username|user|login");
   const labeledPass = extractField(input, "password|pass|pwd");
   const labeledServer = extractField(input, "server|portal|host|domain|url");
-  const serial = extractField(input, "serial(?:[ _-]?number)?");
+  const serial = extractField(input, "serial(?:[ _-]?number)?|sn");
   const deviceId1 = extractField(input, "device[ _-]?id[ _-]?1");
   const deviceId2 = extractField(input, "device[ _-]?id[ _-]?2");
 
@@ -136,11 +159,13 @@ export function detectCredential(rawInput: string): DetectResult {
       ok: true,
       credential: {
         type: "stalker",
-        server: normalizeServer(portal),
+        server: normalizeStalkerServer(portal),
         mac,
         ...(serial ? { serial } : {}),
         ...(deviceId1 ? { deviceId1 } : {}),
         ...(deviceId2 ? { deviceId2 } : {}),
+        ...(labeledUser ? { username: labeledUser } : {}),
+        ...(labeledPass ? { password: labeledPass } : {}),
       },
     };
   }
@@ -197,7 +222,7 @@ export function detectCredential(rawInput: string): DetectResult {
 
 /** A line that labels a field belongs to the record above it, not a new one. */
 const FIELD_LINE_RE =
-  /^\s*(?:username|user|login|password|pass|pwd|server|portal|host|domain|url|mac|serial(?:[ _-]?number)?|device[ _-]?id[ _-]?[12])\s*[:=]/i;
+  /^\s*(?:username|user|login|password|pass|pwd|server|portal|host|domain|url|mac|serial(?:[ _-]?number)?|sn|device[ _-]?id[ _-]?[12])\s*[:=]/i;
 
 /**
  * Split free-form text into one string per credential.

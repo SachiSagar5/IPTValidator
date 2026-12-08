@@ -2,13 +2,13 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChevronDown, Copy, Film, PlayCircle } from "lucide-react";
 import { toast } from "sonner";
 
-import { ChannelPlayer } from "@/components/ChannelPlayer";
+import { ChannelPlayer, type StalkerProxyAuth } from "@/components/ChannelPlayer";
 import { Button, Spinner } from "@/components/ui/primitives";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { cn } from "@/lib/utils";
 import { buildM3U, type Channel } from "@/lib/m3u";
 import { copyToClipboard } from "@/lib/playlist-store";
-import type { SeriesItem, SeriesSeason, VodItem } from "@/lib/panel.functions";
+import type { SeriesEpisode, SeriesItem, SeriesSeason, VodItem } from "@/lib/panel.functions";
 
 const MOVIES_PER_PAGE = 50;
 const SERIES_PER_PAGE = 24;
@@ -126,13 +126,7 @@ function GroupChips({
   );
 }
 
-function EpisodeRow({
-  episode,
-  onPlay,
-}: {
-  episode: { id: string; name: string; url: string; logo?: string };
-  onPlay: (c: Channel) => void;
-}) {
+function EpisodeRow({ episode, onPlay }: { episode: SeriesEpisode; onPlay: (c: Channel) => void }) {
   const [failed, setFailed] = useState(false);
   return (
     <button
@@ -143,6 +137,12 @@ function EpisodeRow({
           name: episode.name,
           url: episode.url,
           ...(episode.logo ? { logo: episode.logo } : {}),
+          ...(episode.stalkerCmd
+            ? { stalkerCmd: episode.stalkerCmd, stalkerType: "series" as const }
+            : {}),
+          ...(episode.stalkerSeriesEpisode !== undefined
+            ? { stalkerSeriesEpisode: episode.stalkerSeriesEpisode }
+            : {}),
         })
       }
       className="flex w-full items-center gap-3 rounded-lg border border-border bg-surface/40 px-3 py-2 text-left transition-colors hover:bg-secondary/50"
@@ -289,6 +289,11 @@ function MoviesPanel({
                       url: m.url,
                       ...(m.group ? { group: m.group } : {}),
                       ...(m.logo ? { logo: m.logo } : {}),
+                      ...(m.stalkerCmd
+                        ? { stalkerCmd: m.stalkerCmd, stalkerType: "vod" as const }
+                        : {}),
+                      ...(m.stalkerMovieId ? { stalkerMovieId: m.stalkerMovieId } : {}),
+                      ...(m.stalkerHasFiles ? { stalkerHasFiles: m.stalkerHasFiles } : {}),
                     })
                   }
                   className="block w-full text-left"
@@ -505,13 +510,18 @@ export function VodSection({
   series,
   loadSeriesEpisodes,
   onSave,
+  resolvePlay,
 }: {
   movies: VodItem[];
   series: SeriesItem[];
   loadSeriesEpisodes: (s: SeriesItem) => Promise<SeriesItem>;
   onSave: (channels: Channel[], defaultName: string) => void;
+  resolvePlay?: (
+    c: Channel,
+  ) => Promise<{ channel: Channel; stalkerProxy?: StalkerProxyAuth | null } | null>;
 }) {
   const [playing, setPlaying] = useState<Channel | null>(null);
+  const [playingProxy, setPlayingProxy] = useState<StalkerProxyAuth | null>(null);
   const [playingKind, setPlayingKind] = useState<"live" | "movie">("movie");
   const [playerKey, setPlayerKey] = useState(0);
   const playerRef = useRef<HTMLDivElement>(null);
@@ -523,9 +533,21 @@ export function VodSection({
   if (movies.length === 0 && series.length === 0) return null;
 
   const play = (c: Channel) => {
-    setPlayerKey((k) => k + 1);
-    setPlayingKind("movie");
-    setPlaying(c);
+    void (async () => {
+      if (resolvePlay && c.stalkerCmd) {
+        const resolved = await resolvePlay(c);
+        if (!resolved) return;
+        setPlayerKey((k) => k + 1);
+        setPlayingKind("movie");
+        setPlayingProxy(resolved.stalkerProxy ?? null);
+        setPlaying(resolved.channel);
+        return;
+      }
+      setPlayerKey((k) => k + 1);
+      setPlayingKind("movie");
+      setPlayingProxy(null);
+      setPlaying(c);
+    })();
   };
 
   return (
@@ -545,7 +567,11 @@ export function VodSection({
             key={playerKey}
             channel={playing}
             kind={playingKind}
-            onClose={() => setPlaying(null)}
+            stalkerProxy={playingProxy}
+            onClose={() => {
+              setPlaying(null);
+              setPlayingProxy(null);
+            }}
           />
         </div>
       )}

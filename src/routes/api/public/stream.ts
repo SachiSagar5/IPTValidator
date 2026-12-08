@@ -1,4 +1,10 @@
 import { createFileRoute } from "@tanstack/react-router";
+import {
+  STALKER_MAG_USER_AGENT,
+  buildStalkerCookie,
+  normalizeStalkerMacAddress,
+  normalizeStalkerSerialNumber,
+} from "@/lib/stalker";
 
 /**
  * Streaming proxy so the browser can play channels that block cross-origin playback.
@@ -25,11 +31,23 @@ function assertPublicHttpUrl(raw: string): URL {
 
 const PROXY_PATH = "/api/public/stream";
 
-function proxied(target: string): string {
-  return `${PROXY_PATH}?url=${encodeURIComponent(target)}`;
+type StalkerProxyAuth = {
+  mac?: string;
+  token?: string;
+  sn?: string;
+  origin?: string;
+};
+
+function proxied(target: string, auth?: StalkerProxyAuth): string {
+  const params = new URLSearchParams({ url: target });
+  if (auth?.mac) params.set("mac", auth.mac);
+  if (auth?.token) params.set("token", auth.token);
+  if (auth?.sn) params.set("sn", auth.sn);
+  if (auth?.origin) params.set("origin", auth.origin);
+  return `${PROXY_PATH}?${params.toString()}`;
 }
 
-function rewritePlaylist(text: string, base: URL): string {
+function rewritePlaylist(text: string, base: URL, auth?: StalkerProxyAuth): string {
   return text
     .split("\n")
     .map((line) => {
@@ -39,14 +57,14 @@ function rewritePlaylist(text: string, base: URL): string {
         // Rewrite URI="..." attributes (keys, media, i-frame playlists).
         return trimmed.replace(/URI="([^"]+)"/g, (_m, uri: string) => {
           try {
-            return `URI="${proxied(new URL(uri, base).toString())}"`;
+            return `URI="${proxied(new URL(uri, base).toString(), auth)}"`;
           } catch {
             return `URI="${uri}"`;
           }
         });
       }
       try {
-        return proxied(new URL(trimmed, base).toString());
+        return proxied(new URL(trimmed, base).toString(), auth);
       } catch {
         return line;
       }
@@ -64,7 +82,8 @@ const HOP_BY_HOP = new Set([
 ]);
 
 async function handle(request: Request, method: "GET" | "HEAD") {
-  const raw = new URL(request.url).searchParams.get("url");
+  const reqUrl = new URL(request.url);
+  const raw = reqUrl.searchParams.get("url");
   if (!raw) return new Response("Missing url", { status: 400 });
 
   let target: URL;
@@ -74,11 +93,37 @@ async function handle(request: Request, method: "GET" | "HEAD") {
     return new Response("Blocked url", { status: 400 });
   }
 
-  const headers: Record<string, string> = {
-    "user-agent": "VLC/3.0.20 LibVLC/3.0.20",
-    accept: "*/*",
-    referer: `${target.protocol}//${target.host}/`,
-  };
+  const macParam = normalizeStalkerMacAddress(reqUrl.searchParams.get("mac"));
+  const tokenParam = (reqUrl.searchParams.get("token") ?? "").trim();
+  const snParam = normalizeStalkerSerialNumber(reqUrl.searchParams.get("sn"));
+  const originParam = (reqUrl.searchParams.get("origin") ?? "").trim();
+
+  const stalkerAuth: StalkerProxyAuth | undefined = macParam
+    ? {
+        mac: macParam,
+        ...(tokenParam ? { token: tokenParam } : {}),
+        ...(snParam ? { sn: snParam } : {}),
+        ...(originParam ? { origin: originParam } : {}),
+      }
+    : undefined;
+
+  const headers: Record<string, string> = macParam
+    ? {
+        cookie: buildStalkerCookie(macParam, snParam),
+        "user-agent": STALKER_MAG_USER_AGENT,
+        "x-user-agent": STALKER_MAG_USER_AGENT,
+        accept: "*/*",
+        ...(snParam ? { sn: snParam } : {}),
+        ...(tokenParam ? { authorization: `Bearer ${tokenParam}` } : {}),
+        ...(originParam
+          ? { origin: originParam, referer: `${originParam.replace(/\/+$/, "")}/` }
+          : { referer: `${target.protocol}//${target.host}/` }),
+      }
+    : {
+        "user-agent": "VLC/3.0.20 LibVLC/3.0.20",
+        accept: "*/*",
+        referer: `${target.protocol}//${target.host}/`,
+      };
   const range = request.headers.get("range");
   if (range) headers["range"] = range;
 
@@ -107,13 +152,19 @@ async function handle(request: Request, method: "GET" | "HEAD") {
     if (text.includes("#EXTM3U")) {
       const finalUrl = new URL(upstream.url || target.toString());
       out.set("content-type", "application/vnd.apple.mpegurl");
-      return new Response(rewritePlaylist(text, finalUrl), { status: upstream.status, headers: out });
+      return new Response(rewritePlaylist(text, finalUrl, stalkerAuth), {
+        status: upstream.status,
+        headers: out,
+      });
     }
     return new Response(text, { status: upstream.status, headers: out });
   }
 
   if (!out.get("content-type")) out.set("content-type", "video/mp2t");
-  return new Response(method === "HEAD" ? null : upstream.body, { status: upstream.status, headers: out });
+  return new Response(method === "HEAD" ? null : upstream.body, {
+    status: upstream.status,
+    headers: out,
+  });
 }
 
 export const Route = createFileRoute("/api/public/stream")({

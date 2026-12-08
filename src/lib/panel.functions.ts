@@ -3,40 +3,32 @@ import {
   browserHeaders,
   cloudflareBlockMessage,
   describeHttpFailure,
-  firstErrorMessage,
   looksLikeCloudflare,
   playerHeaders,
   responseErrorDetail,
-  statusLabel,
-  truncate,
 } from "./http";
+import {
+  discoverAndAuthenticateStalker,
+  fetchStalkerCategories,
+  fetchStalkerItvChannels,
+  fetchStalkerPagedList,
+  isStalkerPortalFlagEnabled,
+  isStalkerStreamCredentialSafe,
+  normalizeStalkerIdentity,
+  normalizeStalkerMacAddress,
+  normalizeStalkerPlaybackCommand,
+  normalizeStalkerPortalUrl,
+  resolveStalkerArtwork,
+  resolveStalkerPlayableUrl,
+  resolveStalkerPlaybackUrl,
+  resolveStalkerStaticPlaybackUrl,
+  stalkerSessionRequest,
+  type StalkerChannelRow,
+  type StalkerIdentityInput,
+  type StalkerSessionState,
+} from "./stalker";
 
-const MAX_BYTES = 12_000_000;
-
-function assertPublicHttpUrl(raw: string): URL {
-  let u: URL;
-  try {
-    u = new URL(raw);
-  } catch {
-    throw new Error("That is not a valid URL.");
-  }
-  if (u.protocol !== "http:" && u.protocol !== "https:") {
-    throw new Error("Only http and https links are supported.");
-  }
-  const host = u.hostname.toLowerCase();
-  const blocked =
-    host === "localhost" ||
-    host === "0.0.0.0" ||
-    host.endsWith(".local") ||
-    host === "[::1]" ||
-    /^127\./.test(host) ||
-    /^10\./.test(host) ||
-    /^192\.168\./.test(host) ||
-    /^169\.254\./.test(host) ||
-    /^172\.(1[6-9]|2\d|3[01])\./.test(host);
-  if (blocked) throw new Error("Private and local network addresses are not allowed.");
-  return u;
-}
+export type { StalkerChannelRow, StalkerIdentityInput };
 
 async function withTimeout<T>(ms: number, fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
   const controller = new AbortController();
@@ -46,34 +38,6 @@ async function withTimeout<T>(ms: number, fn: (signal: AbortSignal) => Promise<T
   } finally {
     clearTimeout(timer);
   }
-}
-
-async function fetchText(url: URL, timeoutMs = 20_000): Promise<string> {
-  const request = (headers: Record<string, string>) =>
-    withTimeout(timeoutMs, (signal) =>
-      fetch(url.toString(), { signal, redirect: "follow", headers }),
-    );
-
-  let res = await request(playerHeaders());
-  let text = await res.text();
-
-  // Cloudflare sometimes rejects the VLC player agent but allows a browser
-  // agent through — retry once before giving up on a blocked/challenged page.
-  if (
-    !res.ok &&
-    looksLikeCloudflare(text) &&
-    !cloudflareBlockMessage(text)?.includes("taken offline")
-  ) {
-    const retry = await request(browserHeaders("*/*"));
-    const retryText = await retry.text();
-    if (retry.ok || !looksLikeCloudflare(retryText)) {
-      res = retry;
-      text = retryText;
-    }
-  }
-
-  if (!res.ok) throw new Error(describeHttpFailure(res, text));
-  return text.slice(0, MAX_BYTES);
 }
 
 async function fetchJson<T = unknown>(url: URL, headers?: Record<string, string>): Promise<T> {
@@ -318,478 +282,186 @@ export const checkXtreamAccount = createServerFn({ method: "POST" })
   });
 
 // ---------------------------------------------------------------------------
-// Stalker Portal API — wire format ported from iptvnator
+// Stalker Portal API — aligned with 4gray/iptvnator
 // ---------------------------------------------------------------------------
 
-type StalkerChannel = {
-  id?: number;
-  name?: string;
-  tv_genre_id?: string;
-  cmds?: string[];
-  tvg_logo?: string;
-  tvg_id?: string;
-  number?: number;
-  archive?: number;
-  cmd?: string;
-};
-
-type StalkerCategory = {
-  id?: string;
-  name?: string;
-};
-
-function buildStalkerM3u(channels: StalkerChannel[], categoryMap: Map<string, string>): string {
+function buildStalkerM3u(channels: StalkerChannelRow[]): string {
   const lines = ["#EXTM3U"];
   for (const ch of channels) {
-    if (!ch.cmd && (!ch.cmds || ch.cmds.length === 0)) continue;
-    const streamUrl = ch.cmd || ch.cmds?.[0] || "";
-    if (!streamUrl) continue;
-    const group = ch.tv_genre_id ? (categoryMap.get(ch.tv_genre_id) ?? "") : "";
-    const logo = ch.tvg_logo || "";
-    const tvgId = ch.tvg_id || String(ch.id ?? "");
-    const name = ch.name || `Channel ${ch.number ?? ch.id ?? "?"}`;
+    if (!ch.url) continue;
     const attrs = [
-      tvgId ? `tvg-id="${tvgId}"` : "",
-      logo ? `tvg-logo="${logo}"` : "",
-      group ? `group-title="${group}"` : "",
+      ch.tvgId ? `tvg-id="${ch.tvgId}"` : "",
+      ch.logo ? `tvg-logo="${ch.logo}"` : "",
+      ch.group ? `group-title="${ch.group}"` : "",
     ]
       .filter(Boolean)
       .join(" ");
-    lines.push(`#EXTINF:-1${attrs ? " " + attrs : ""},${name}`);
-    lines.push(streamUrl);
+    lines.push(`#EXTINF:-1${attrs ? " " + attrs : ""},${ch.name}`);
+    lines.push(ch.url);
   }
   return lines.join("\n") + "\n";
-}
-
-export type StalkerIdentityInput = {
-  serialNumber?: string;
-  deviceId1?: string;
-  deviceId2?: string;
-};
-
-// ---------------------------------------------------------------------------
-// Stalker wire-format helpers (ported from iptvnator)
-// ---------------------------------------------------------------------------
-
-const STALKER_MAG_USER_AGENT =
-  "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG250";
-
-const STALKER_STB_PROFILE_PARAMS: Record<string, string> = {
-  ver: "ImageDescription: 0.2.18-r23-250; ImageDate: Wed Oct 21 11:10:12 EEST 2020; PORTAL version: 5.6.2; API Version: JS API version: 343; STB API version: 146; Player Engine version: 0x58c",
-  stb_type: "MAG250",
-  hw_version: "1.7-BD-00",
-  image_version: "218",
-  client_type: "STB",
-  num_banks: "2",
-  video_out: "hdmi",
-  hd: "1",
-};
-
-const STALKER_LEGACY_SERIAL = "BEDACD4569BAF";
-const STALKER_CFDUID_SUFFIX = "e030245495acd6ebfc1";
-
-function normalizeStalkerSerial(value: string | undefined): string | undefined {
-  const serial = (value ?? "").trim();
-  if (!serial) return undefined;
-  if (serial.toUpperCase() === STALKER_LEGACY_SERIAL) return undefined;
-  return serial;
-}
-
-type StalkerIdentity = {
-  serial: string;
-  deviceId1: string;
-  deviceId2: string;
-};
-
-function normalizeStalkerIdentity(id: StalkerIdentityInput | undefined): StalkerIdentity {
-  return {
-    serial: normalizeStalkerSerial(id?.serialNumber) ?? "",
-    deviceId1: (id?.deviceId1 ?? "").trim(),
-    deviceId2: (id?.deviceId2 ?? "").trim(),
-  };
 }
 
 function clean(value: string | undefined | null): string {
   return typeof value === "string" ? value.trim() : "";
 }
 
-// Device identity only — the auth token is appended by each caller.
-function stalkerIdentityHeaders(id: StalkerIdentityInput | undefined): Record<string, string> {
-  const identity = normalizeStalkerIdentity(id);
-  const headers: Record<string, string> = {};
-  if (identity.serial) headers["SN"] = identity.serial;
-  if (identity.deviceId1) headers["Device-Id"] = identity.deviceId1;
-  if (identity.deviceId2) headers["Device-Id-2"] = identity.deviceId2;
-  return headers;
-}
+type StalkerSessionInput = {
+  server: string;
+  mac: string;
+  token?: string;
+  isFullStalkerPortal?: boolean;
+} & StalkerIdentityInput;
 
-function buildStalkerSerialCfduid(serial: string): string {
-  return serial
-    .toLowerCase()
-    .replace(/[^a-f0-9]/g, "")
-    .concat(STALKER_CFDUID_SUFFIX)
-    .slice(0, 32)
-    .padEnd(32, "0");
-}
-
-function buildStalkerCookie(mac: string, serial: string): string {
-  const parts = [`mac=${mac}`, "stb_lang=en_US@rg=dezzzz", "timezone=Europe/Berlin"];
-  if (serial) parts.push(`__cfduid=${buildStalkerSerialCfduid(serial)}`);
-  return parts.join("; ");
-}
-
-function buildStalkerHeaders(
-  mac: string,
-  identity: StalkerIdentity,
-  token: string,
-): Record<string, string> {
-  const headers: Record<string, string> = {
-    Cookie: buildStalkerCookie(mac, identity.serial),
-    "User-Agent": STALKER_MAG_USER_AGENT,
-    "X-User-Agent": STALKER_MAG_USER_AGENT,
-    Accept: "*/*",
-    Connection: "keep-alive",
-    "Accept-Language": "en-US,en;q=0.9",
-  };
-  if (identity.serial) headers["SN"] = identity.serial;
-  if (token) headers["Authorization"] = `Bearer ${token}`;
-  return headers;
-}
-
-function stalkerRandom(): string {
-  return Math.random().toString(16).slice(2, 10).toUpperCase();
-}
-
-function toFiniteNumber(value: unknown): number | undefined {
-  const n = typeof value === "number" ? value : Number(value);
-  return Number.isFinite(n) ? n : undefined;
-}
-
-function normalizeStalkerServerUrl(server: string): string {
-  let raw = server.trim();
-  if (!/^https?:\/\//i.test(raw)) raw = "http://" + raw;
-  const url = new URL(raw);
-  url.search = "";
-  url.hash = "";
-  const pathname = url.pathname.replace(/\/+$/, "");
-  return `${url.origin}${pathname}`;
-}
-
-function addStalkerCandidatePaths(candidates: Set<string>, origin: string, dir: string): void {
-  const root = dir === "/" ? "" : dir;
-  candidates.add(`${origin}${root}/portal.php`);
-  candidates.add(`${origin}${root}/server/load.php`);
-  if (!root.endsWith("/stalker_portal")) {
-    candidates.add(`${origin}${root}/stalker_portal/server/load.php`);
+function validateStalkerInput<T extends StalkerSessionInput>(data: T) {
+  if (!data.server || !data.mac) {
+    throw new Error("Server URL and MAC address are required.");
   }
-}
-
-function buildStalkerEndpointCandidates(server: string): string[] {
-  let raw = server.trim();
-  if (!/^https?:\/\//i.test(raw)) raw = "http://" + raw;
-  const base = assertPublicHttpUrl(raw);
-  base.search = "";
-  base.hash = "";
-  const pathname = base.pathname.replace(/\/+$/, "");
-  const candidates = new Set<string>();
-
-  if (/\.php$/i.test(pathname)) {
-    candidates.add(`${base.origin}${pathname}`);
-    const parent = pathname.slice(0, pathname.lastIndexOf("/")) || "/";
-    addStalkerCandidatePaths(candidates, base.origin, parent);
-  } else {
-    const segments = pathname.split("/").filter(Boolean);
-    const last = segments[segments.length - 1];
-    if (last && last.toLowerCase() === "c") segments.pop();
-    const dir = segments.length === 0 ? "/" : "/" + segments.join("/");
-    addStalkerCandidatePaths(candidates, base.origin, dir);
+  const mac = normalizeStalkerMacAddress(data.mac);
+  if (!mac) {
+    throw new Error("Enter a valid MAC address (e.g. 00:1A:79:XX:XX:XX).");
   }
-  return [...candidates];
-}
-
-// CMD values arrive pre-encoded from portals; encodeURIComponent would double-encode
-// every "://" and "?" in a stream URL, so each byte is escaped individually.
-const STALKER_SAFE_CMD_CHAR = /^[A-Za-z0-9\-_.~!*()/:?@$,+=[\]%]$/;
-
-function encodeStalkerCmdValue(value: string): string {
-  let out = "";
-  for (const byte of new TextEncoder().encode(value)) {
-    const ch = String.fromCharCode(byte);
-    out += STALKER_SAFE_CMD_CHAR.test(ch)
-      ? ch
-      : `%${byte.toString(16).toUpperCase().padStart(2, "0")}`;
-  }
-  return out;
-}
-
-function buildStalkerRequestUrl(
-  endpoint: string,
-  params: Record<string, string | number | undefined>,
-): string {
-  const url = new URL(endpoint);
-  const entries: [string, string][] = [];
-  let hasJsWrapper = false;
-  for (const [key, value] of Object.entries(params)) {
-    if (value === undefined || value === null) continue;
-    const str = String(value);
-    if (key === "JsHttpRequest") hasJsWrapper = true;
-    entries.push([key, key === "cmd" ? encodeStalkerCmdValue(str) : encodeURIComponent(str)]);
-  }
-  if (!hasJsWrapper) entries.push(["JsHttpRequest", "1-xml"]);
-  const query = entries.map(([k, v]) => `${encodeURIComponent(k)}=${v}`).join("&");
-  return `${url.origin}${url.pathname}${query ? `?${query}` : ""}`;
-}
-
-const STALKER_AUTH_FAILURE_TEXT = [
-  /^authorization failed[.!]*(?:\s*\d+)?$/i,
-  /^access denied[.!]*$/i,
-  /^unauthorized request[.!]*$/i,
-];
-
-const STALKER_AUTH_FAILURE_PHRASES = [
-  /authorization\s+failed/i,
-  /access\s+denied/i,
-  /unauthorized\s+request/i,
-  /auth\s+failed/i,
-  /invalid\s+token/i,
-  /\bunauthorized\b/i,
-  /authorization/i,
-];
-
-function isStalkerAuthFailureBody(body: string): boolean {
-  const text = body.trim();
-  if (!text) return false;
-  if (text.length <= 64) {
-    for (const re of STALKER_AUTH_FAILURE_TEXT) if (re.test(text)) return true;
-  }
-  if (text.length <= 200) {
-    for (const re of STALKER_AUTH_FAILURE_PHRASES) if (re.test(text)) return true;
-  }
-  return false;
-}
-
-function stalkerErrorText(status: number, body: string): string {
-  const text = body.trim();
-  if (!text) return `HTTP ${status}`;
-  return truncate(text, 300);
-}
-
-type StalkerRequestResult = {
-  status: number;
-  ok: boolean;
-  body: string;
-};
-
-async function stalkerRequest(
-  url: string,
-  headers: Record<string, string>,
-  timeoutMs = 15_000,
-): Promise<StalkerRequestResult> {
-  const target = assertPublicHttpUrl(url);
-  return withTimeout(timeoutMs, async (signal) => {
-    const res = await fetch(target, { method: "GET", headers, redirect: "follow", signal });
-    const body = await res.text();
-    return { status: res.status, ok: res.ok, body };
-  });
-}
-
-function isStalkerFatalNetworkError(error: unknown): boolean {
-  const seen = new Set<unknown>();
-  let current: unknown = error;
-  while (current && typeof current === "object" && !seen.has(current)) {
-    seen.add(current);
-    const code = (current as { code?: unknown }).code;
-    if (code === "ECONNREFUSED" || code === "ENOTFOUND") return true;
-    current = (current as { cause?: unknown }).cause;
-  }
-  return false;
-}
-
-type StalkerProbeKind = "auth-required" | "data" | "not-a-portal";
-
-function classifyStalkerProbe(result: StalkerRequestResult): StalkerProbeKind {
-  if (result.status === 401 || result.status === 403) return "auth-required";
-  const body = result.body.trim();
-  if (!body) return "not-a-portal";
-  if (isStalkerAuthFailureBody(body)) return "auth-required";
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(body);
-  } catch {
-    return "not-a-portal";
-  }
-  if (!parsed || typeof parsed !== "object") return "not-a-portal";
-  const js = (parsed as { js?: unknown }).js;
-  if (Array.isArray(js)) return "data";
-  if (js && typeof js === "object") {
-    const obj = js as { data?: unknown; error?: unknown; msg?: unknown };
-    if (obj.error || obj.msg) return "not-a-portal";
-    if (Array.isArray(obj.data)) return "data";
-  }
-  return "not-a-portal";
-}
-
-const stalkerEndpointCache = new Map<string, string>();
-
-async function resolveStalkerEndpoint(server: string, mac: string): Promise<string> {
-  const normalized = normalizeStalkerServerUrl(server);
-  assertPublicHttpUrl(normalized);
-  const cached = stalkerEndpointCache.get(normalized);
-  if (cached) return cached;
-
-  const candidates = buildStalkerEndpointCandidates(server);
-  const headers = buildStalkerHeaders(mac, { serial: "", deviceId1: "", deviceId2: "" }, "");
-  const probed: string[] = [];
-
-  for (const endpoint of candidates) {
-    probed.push(endpoint);
-    try {
-      const url = buildStalkerRequestUrl(endpoint, { type: "itv", action: "get_genres" });
-      const result = await stalkerRequest(url, headers, 12_000);
-      const kind = classifyStalkerProbe(result);
-      if (kind === "auth-required" || kind === "data") {
-        stalkerEndpointCache.set(normalized, endpoint);
-        return endpoint;
-      }
-    } catch (error) {
-      if (isStalkerFatalNetworkError(error)) {
-        const detail = firstErrorMessage(error);
-        throw new Error(`Could not reach ${normalized} — ${detail}`);
-      }
-    }
-  }
-
-  throw new Error(`No Stalker portal answered at ${normalized}. Probed: ${probed.join(", ")}`);
-}
-
-type StalkerApiResponse = {
-  status: number;
-  ok: boolean;
-  body: string;
-  json?: unknown;
-};
-
-type StalkerTokenResponse = StalkerApiResponse & {
-  jwt?: string;
-  js?: { token?: string };
-};
-
-async function stalkerApiGet(
-  endpoint: string,
-  headers: Record<string, string>,
-  params: Record<string, string | number | undefined>,
-): Promise<StalkerApiResponse> {
-  const url = buildStalkerRequestUrl(endpoint, params);
-  const result = await stalkerRequest(url, headers);
-  const text = result.body.trim();
-  let json: unknown;
-  if (text) {
-    try {
-      json = JSON.parse(text);
-    } catch {
-      json = undefined;
-    }
-  }
+  const server = normalizeStalkerPortalUrl(data.server);
   return {
-    status: result.status,
-    ok: result.ok,
-    body: result.body,
-    ...(json === undefined ? {} : { json }),
+    server,
+    mac,
+    token: clean(data.token),
+    ...(typeof data.isFullStalkerPortal === "boolean"
+      ? { isFullStalkerPortal: data.isFullStalkerPortal }
+      : {}),
+    serialNumber: clean(data.serialNumber),
+    deviceId1: clean(data.deviceId1),
+    deviceId2: clean(data.deviceId2),
+    signature1: clean(data.signature1),
+    signature2: clean(data.signature2),
+    username: clean(data.username),
+    password: typeof data.password === "string" ? data.password : "",
   };
+}
+
+async function resolveOrReuseStalkerSession(
+  data: ReturnType<typeof validateStalkerInput>,
+): Promise<StalkerSessionState> {
+  const looksLikeEndpoint = /\.php$/i.test(new URL(data.server).pathname);
+  const canReuse = looksLikeEndpoint && (data.isFullStalkerPortal === false || Boolean(data.token));
+
+  if (canReuse) {
+    const credentials =
+      data.username || data.password
+        ? {
+            ...(data.username ? { username: data.username } : {}),
+            ...(data.password ? { password: data.password } : {}),
+          }
+        : undefined;
+    return {
+      endpoint: data.server,
+      mac: data.mac,
+      isFullStalkerPortal: data.isFullStalkerPortal ?? Boolean(data.token),
+      token: data.token,
+      identity: normalizeStalkerIdentity(data),
+      ...(credentials ? { credentials } : {}),
+    };
+  }
+
+  return discoverAndAuthenticateStalker(data.server, data.mac, data);
 }
 
 export const loginStalker = createServerFn({ method: "POST" })
-  .validator((data: { server: string; mac: string } & StalkerIdentityInput) => {
-    if (!data.server || !data.mac) {
-      throw new Error("Server URL and MAC address are required.");
-    }
-    let base = data.server.trim();
-    if (!/^https?:\/\//i.test(base)) base = "http://" + base;
-    const url = new URL(base);
-    const mac = data.mac.trim().replace(/-/g, ":").toUpperCase();
-    return {
-      server: url.origin,
-      mac,
-      serialNumber: clean(data.serialNumber),
-      deviceId1: clean(data.deviceId1),
-      deviceId2: clean(data.deviceId2),
-    };
-  })
+  .validator((data: { server: string; mac: string } & StalkerIdentityInput) =>
+    validateStalkerInput(data),
+  )
   .handler(async ({ data }) => {
-    const { server, mac } = data;
-    const identity = stalkerIdentityHeaders(data);
+    const session = await discoverAndAuthenticateStalker(data.server, data.mac, data);
+    const categoryMap = await fetchStalkerCategories(session, "itv");
+    const channels = await fetchStalkerItvChannels(session, categoryMap);
 
-    // 1. Get token
-    const tokenUrl = new URL(`${server}/stalker_portal/server/api.php`);
-    tokenUrl.searchParams.set("type", "stb");
-    tokenUrl.searchParams.set("action", "handshake");
-    const tokenResp = await fetchJson<StalkerTokenResponse>(tokenUrl, {
-      Mac: mac,
-      ...identity,
-    });
-    const token = tokenResp.jwt || tokenResp.js?.token;
-    if (!token) {
-      const detail = firstErrorMessage(tokenResp);
-      throw new Error(
-        detail
-          ? `Could not authenticate — ${detail}`
-          : "Could not authenticate — check server and MAC address.",
-      );
+    if (channels.length === 0) {
+      throw new Error("Portal accepted the MAC address but returned no live channels.");
     }
 
-    const authHeaders: Record<string, string> = {
-      Mac: mac,
-      ...identity,
-      Authorization: `Bearer ${token}`,
+    const text = buildStalkerM3u(channels);
+    return {
+      text,
+      finalUrl: session.endpoint,
+      count: channels.length,
+      token: session.token,
+      isFullStalkerPortal: session.isFullStalkerPortal,
+      channels,
     };
+  });
 
-    // 2. Fetch live categories
-    const catUrl = new URL(`${server}/stalker_portal/server/api.php`);
-    catUrl.searchParams.set("type", "itv");
-    catUrl.searchParams.set("action", "get_genres");
-    let categories: StalkerCategory[] = [];
-    try {
-      categories = (await fetchJson<StalkerCategory[]>(catUrl, authHeaders)) as typeof categories;
-    } catch {
-      // optional
-    }
-    const categoryMap = new Map<string, string>();
-    for (const c of categories) {
-      if (c.id && c.name) categoryMap.set(String(c.id), c.name);
-    }
-
-    // 3. Fetch channels
-    const chUrl = new URL(`${server}/stalker_portal/server/api.php`);
-    chUrl.searchParams.set("type", "itv");
-    chUrl.searchParams.set("action", "get_ordered_list");
-    chUrl.searchParams.set("p", "1");
-    chUrl.searchParams.set("c", "5000");
-    let channels: StalkerChannel[] = [];
-    let channelError: string | null = null;
-    try {
-      const resp = await fetchJson<{ js?: { data?: StalkerChannel[] } } | StalkerChannel[]>(
-        chUrl,
-        authHeaders,
+export const resolveStalkerStream = createServerFn({ method: "POST" })
+  .validator(
+    (
+      data: StalkerSessionInput & {
+        cmd: string;
+        type?: "itv" | "vod" | "series";
+        movieId?: string;
+        hasFiles?: boolean;
+        seriesEpisode?: number;
+        useHttpTmpLink?: boolean;
+        useLoadBalancing?: boolean;
+      },
+    ) => {
+      const base = validateStalkerInput(data);
+      const cmd = clean(data.cmd);
+      if (!cmd) throw new Error("A Stalker stream command is required.");
+      const type = data.type === "vod" || data.type === "series" ? data.type : ("itv" as const);
+      return {
+        ...base,
+        cmd,
+        type,
+        movieId: clean(data.movieId),
+        hasFiles: Boolean(data.hasFiles),
+        ...(typeof data.seriesEpisode === "number" ? { seriesEpisode: data.seriesEpisode } : {}),
+        ...(typeof data.useHttpTmpLink === "boolean"
+          ? { useHttpTmpLink: data.useHttpTmpLink }
+          : {}),
+        ...(typeof data.useLoadBalancing === "boolean"
+          ? { useLoadBalancing: data.useLoadBalancing }
+          : {}),
+      };
+    },
+  )
+  .handler(async ({ data }) => {
+    // Check if the command is already a static HTTP URL that does not need create_link.
+    if (data.seriesEpisode === undefined && !data.hasFiles) {
+      const staticUrl = resolveStalkerStaticPlaybackUrl(
+        {
+          ...(data.useHttpTmpLink !== undefined ? { use_http_tmp_link: data.useHttpTmpLink } : {}),
+          ...(data.useLoadBalancing !== undefined
+            ? { use_load_balancing: data.useLoadBalancing }
+            : {}),
+        },
+        data.cmd,
       );
-      if (Array.isArray(resp)) {
-        channels = resp;
-      } else if (resp && typeof resp === "object" && "js" in resp && resp.js?.data) {
-        channels = resp.js.data;
+      if (staticUrl) {
+        return {
+          url: staticUrl,
+          token: data.token,
+          endpoint: data.server,
+          isFullStalkerPortal: data.isFullStalkerPortal ?? Boolean(data.token),
+          requiresHeaders: isStalkerStreamCredentialSafe(data.server, staticUrl),
+        };
       }
-    } catch (e) {
-      channelError = e instanceof Error ? e.message : String(e);
     }
 
-    if (!channels.length) {
-      throw new Error(
-        channelError
-          ? `Channel list failed — ${channelError}`
-          : "No channels found — check your MAC address and server.",
-      );
-    }
+    const session = await resolveOrReuseStalkerSession(data);
+    const resolved = await resolveStalkerPlayableUrl(session, {
+      type: data.type,
+      cmd: data.cmd,
+      ...(data.movieId ? { movieId: data.movieId } : {}),
+      ...(data.hasFiles ? { hasFiles: data.hasFiles } : {}),
+      ...(data.seriesEpisode !== undefined ? { seriesEpisode: data.seriesEpisode } : {}),
+    });
 
-    const text = buildStalkerM3u(channels, categoryMap);
-    return { text, finalUrl: server, count: channels.length };
+    return {
+      url: resolved.url,
+      token: resolved.token,
+      endpoint: session.endpoint,
+      isFullStalkerPortal: session.isFullStalkerPortal,
+      requiresHeaders: resolved.requiresHeaders,
+    };
   });
 
 // ---------------------------------------------------------------------------
@@ -803,6 +475,9 @@ export type VodItem = {
   group?: string;
   logo?: string;
   tvgId?: string;
+  stalkerCmd?: string;
+  stalkerMovieId?: string;
+  stalkerHasFiles?: boolean;
 };
 
 export type SeriesEpisode = {
@@ -810,6 +485,8 @@ export type SeriesEpisode = {
   name: string;
   url: string;
   logo?: string;
+  stalkerCmd?: string;
+  stalkerSeriesEpisode?: number;
 };
 
 export type SeriesSeason = {
@@ -824,117 +501,40 @@ export type SeriesItem = {
   group?: string;
   logo?: string;
   seasons: SeriesSeason[];
+  stalkerOrigin?: "vod" | "series";
 };
 
-function normalizeStalkerCmd(cmd: string | undefined | null, server: string): string {
-  if (!cmd) return "";
-  const trimmed = cmd.trim();
-  if (!trimmed) return "";
-  try {
-    const u = new URL(trimmed);
-    if (u.protocol === "http:" || u.protocol === "https:") return u.toString();
-  } catch {
-    // relative path — resolve below
+function groupName(
+  categoryId: unknown,
+  genreIds: unknown,
+  map: Map<string, string>,
+): string | undefined {
+  if (categoryId != null && String(categoryId).trim()) {
+    const found = map.get(String(categoryId).trim());
+    if (found) return found;
   }
-  return `${server}${trimmed.startsWith("/") ? trimmed : "/" + trimmed}`;
-}
-
-function groupName(genreIds: unknown, map: Map<string, string>): string | undefined {
-  if (!Array.isArray(genreIds)) return undefined;
-  for (const g of genreIds) {
-    const n = map.get(String(g));
-    if (n) return n;
+  if (Array.isArray(genreIds)) {
+    for (const g of genreIds) {
+      const n = map.get(String(g));
+      if (n) return n;
+    }
   }
   return undefined;
 }
 
-type StalkerSession = { token: string; headers: Record<string, string> };
-
-async function stalkerAuth(
-  server: string,
-  mac: string,
-  identity: StalkerIdentityInput = {},
-): Promise<StalkerSession> {
-  const identityHeaders = stalkerIdentityHeaders(identity);
-  const handshakeUrl = new URL(`${server}/stalker_portal/server/api.php`);
-  handshakeUrl.searchParams.set("type", "stb");
-  handshakeUrl.searchParams.set("action", "handshake");
-  const tokenResp = await fetchJson<StalkerTokenResponse>(handshakeUrl, {
-    Mac: mac,
-    ...identityHeaders,
-  });
-  const token = tokenResp.jwt || tokenResp.js?.token;
-  if (!token) {
-    const detail = firstErrorMessage(tokenResp);
-    throw new Error(
-      detail ? `Stalker authentication failed — ${detail}` : "Stalker authentication failed.",
-    );
-  }
-  const headers: Record<string, string> = {
-    Mac: mac,
-    ...identityHeaders,
-    Authorization: `Bearer ${token}`,
-  };
-  // Some portals require a profile call to finish authorisation.
-  try {
-    const profileUrl = new URL(`${server}/stalker_portal/server/api.php`);
-    profileUrl.searchParams.set("type", "stb");
-    profileUrl.searchParams.set("action", "get_profile");
-    await fetchJson(profileUrl, headers);
-  } catch {
-    // optional
-  }
-  return { token, headers };
-}
-
-async function stalkerGenres(
-  server: string,
-  type: string,
-  headers: Record<string, string>,
-): Promise<Map<string, string>> {
-  const map = new Map<string, string>();
-  try {
-    const url = new URL(`${server}/stalker_portal/server/api.php`);
-    url.searchParams.set("type", type);
-    url.searchParams.set("action", "get_genres");
-    const resp = await fetchJson<StalkerCategory[]>(url, headers);
-    for (const c of resp) if (c.id && c.name) map.set(String(c.id), c.name);
-  } catch {
-    // optional
-  }
-  return map;
-}
-
-async function stalkerList(
-  server: string,
-  type: string,
-  headers: Record<string, string>,
-  pageSize = 100,
-  maxPages = 8,
-): Promise<unknown[]> {
-  const out: unknown[] = [];
-  for (let p = 1; p <= maxPages; p++) {
-    const url = new URL(`${server}/stalker_portal/server/api.php`);
-    url.searchParams.set("type", type);
-    url.searchParams.set("action", "get_ordered_list");
-    url.searchParams.set("p", String(p));
-    url.searchParams.set("c", String(pageSize));
-    let page: unknown[] = [];
-    try {
-      const resp = await fetchJson<{ js?: { data?: unknown[] } } | unknown[]>(url, headers);
-      if (Array.isArray(resp)) page = resp;
-      else if (resp && typeof resp === "object" && "js" in resp) {
-        const js = (resp as { js?: { data?: unknown[] } }).js;
-        if (js && Array.isArray(js.data)) page = js.data;
+function readRawCmd(row: Record<string, unknown>): string {
+  if (typeof row["cmd"] === "string" && row["cmd"].trim()) return row["cmd"].trim();
+  const cmds = row["cmds"];
+  if (Array.isArray(cmds)) {
+    for (const item of cmds) {
+      if (typeof item === "string" && item.trim()) return item.trim();
+      if (item && typeof item === "object") {
+        const u = (item as { url?: unknown; cmd?: unknown }).url ?? (item as { cmd?: unknown }).cmd;
+        if (typeof u === "string" && u.trim()) return u.trim();
       }
-    } catch {
-      break;
     }
-    if (!page.length) break;
-    out.push(...page);
-    if (page.length < pageSize) break;
   }
-  return out;
+  return "";
 }
 
 export const fetchXtreamVod = createServerFn({ method: "POST" })
@@ -1080,98 +680,240 @@ export const fetchXtreamSeriesEpisodes = createServerFn({ method: "POST" })
   });
 
 export const fetchStalkerVod = createServerFn({ method: "POST" })
-  .validator((data: { server: string; mac: string } & StalkerIdentityInput) => {
-    if (!data.server || !data.mac) throw new Error("Server URL and MAC address are required.");
-    let base = data.server.trim();
-    if (!/^https?:\/\//i.test(base)) base = "http://" + base;
-    return {
-      server: new URL(base).origin,
-      mac: data.mac.trim().replace(/-/g, ":").toUpperCase(),
-      serialNumber: clean(data.serialNumber),
-      deviceId1: clean(data.deviceId1),
-      deviceId2: clean(data.deviceId2),
-    };
-  })
+  .validator((data: StalkerSessionInput) => validateStalkerInput(data))
   .handler(async ({ data }) => {
-    const { server, mac } = data;
-    const { headers } = await stalkerAuth(server, mac, data);
+    const session = await resolveOrReuseStalkerSession(data);
 
     const movies: VodItem[] = [];
     const series: SeriesItem[] = [];
+    const seenSeries = new Set<string>();
 
-    const vodGenres = await stalkerGenres(server, "vod", headers);
+    const vodCategories = await fetchStalkerCategories(session, "vod");
     try {
-      const items = (await stalkerList(server, "vod", headers)) as {
-        id?: number;
-        name?: string;
-        cmd?: string;
-        cmds?: string[];
-        genres?: unknown;
-        cover?: string;
-        cover_big?: string;
-        screenshot_uri?: string;
-      }[];
+      const items = await fetchStalkerPagedList(session, "vod", {}, 6);
       for (const m of items) {
-        const url = normalizeStalkerCmd(m.cmd || m.cmds?.[0], server);
+        const id = m["id"] != null ? String(m["id"]).trim() : "";
+        const name =
+          (typeof m["name"] === "string" && m["name"].trim()) ||
+          (typeof m["o_name"] === "string" && m["o_name"].trim()) ||
+          `Movie ${id}`.trim();
+        const group = groupName(m["category_id"], m["genres"], vodCategories);
+        const logo = resolveStalkerArtwork(
+          session.endpoint,
+          m["cover"],
+          m["cover_big"],
+          m["screenshot_uri"],
+          m["logo"],
+          m["poster_url"],
+        );
+
+        // Some Ministra/Stalker portals store series inside `type=vod` with `is_series=1`.
+        if (isStalkerPortalFlagEnabled(m["is_series"])) {
+          const sid = id || name;
+          if (!seenSeries.has(sid)) {
+            seenSeries.add(sid);
+            series.push({
+              id: sid,
+              name,
+              ...(group ? { group } : {}),
+              ...(logo ? { logo } : {}),
+              seasons: [],
+              stalkerOrigin: "vod",
+            });
+          }
+          continue;
+        }
+
+        const cmd = readRawCmd(m);
+        if (!cmd) continue;
+        const url = resolveStalkerPlaybackUrl(session.endpoint, cmd, cmd);
         if (!url) continue;
-        const group = groupName(m.genres, vodGenres);
-        const logo = m.cover || m.cover_big || m.screenshot_uri;
         movies.push({
-          id: String(m.id ?? url),
-          name: m.name || `Movie ${m.id ?? ""}`.trim(),
+          id: id || url,
+          name,
           url,
           ...(group ? { group } : {}),
           ...(logo ? { logo } : {}),
+          stalkerCmd: cmd,
+          ...(id ? { stalkerMovieId: id } : {}),
+          ...(m["has_files"] !== undefined ? { stalkerHasFiles: true } : {}),
         });
       }
     } catch {
       // optional
     }
 
-    const seriesGenres = await stalkerGenres(server, "series", headers);
+    const seriesCategories = await fetchStalkerCategories(session, "series");
     try {
-      const items = (await stalkerList(server, "series", headers)) as {
-        id?: number;
-        name?: string;
-        cover?: string;
-        genres?: unknown;
-        series?: {
-          id?: number;
-          name?: string;
-          season?: string | number;
-          cmd?: string;
-          cmds?: string[];
-        }[];
-      }[];
+      const items = await fetchStalkerPagedList(session, "series", {}, 6);
       for (const s of items) {
-        const eps = Array.isArray(s.series) ? s.series : [];
+        const id = s["id"] != null ? String(s["id"]).trim() : "";
+        const name =
+          (typeof s["name"] === "string" && s["name"].trim()) ||
+          (typeof s["o_name"] === "string" && s["o_name"].trim()) ||
+          `Series ${id}`.trim();
+        const sid = id || name;
+        if (seenSeries.has(sid)) continue;
+        seenSeries.add(sid);
+
+        const group = groupName(s["category_id"], s["genres"], seriesCategories);
+        const logo = resolveStalkerArtwork(
+          session.endpoint,
+          s["cover"],
+          s["cover_big"],
+          s["screenshot_uri"],
+          s["logo"],
+          s["poster_url"],
+        );
+
         const seasonMap = new Map<number, SeriesEpisode[]>();
-        for (const e of eps) {
-          const url = normalizeStalkerCmd(e.cmd || e.cmds?.[0], server);
-          if (!url) continue;
-          const season = Number(e.season ?? 1) || 1;
-          if (!seasonMap.has(season)) seasonMap.set(season, []);
-          seasonMap.get(season)!.push({
-            id: String(e.id ?? `${s.id}-${e.name ?? season}-${seasonMap.get(season)!.length}`),
-            name: e.name || `Episode ${seasonMap.get(season)!.length + 1}`,
-            url,
-          });
+        const embeddedSeries = s["series"];
+        const baseCmd = readRawCmd(s);
+
+        if (Array.isArray(embeddedSeries)) {
+          for (const e of embeddedSeries) {
+            if (typeof e === "number" || typeof e === "string") {
+              const epNum = Number(e);
+              if (!Number.isFinite(epNum) || !baseCmd) continue;
+              const list = seasonMap.get(1) ?? [];
+              list.push({
+                id: `${sid}-s1-e${epNum}`,
+                name: `Episode ${epNum}`,
+                url: resolveStalkerPlaybackUrl(session.endpoint, baseCmd, baseCmd),
+                stalkerCmd: baseCmd,
+                stalkerSeriesEpisode: epNum,
+              });
+              seasonMap.set(1, list);
+            } else if (e && typeof e === "object") {
+              const rec = e as Record<string, unknown>;
+              const epCmd = readRawCmd(rec) || baseCmd;
+              if (!epCmd) continue;
+              const url = resolveStalkerPlaybackUrl(session.endpoint, epCmd, epCmd);
+              if (!url) continue;
+              const seasonNum = Number(rec["season"] ?? 1) || 1;
+              const list = seasonMap.get(seasonNum) ?? [];
+              list.push({
+                id: String(rec["id"] ?? `${sid}-${seasonNum}-${list.length + 1}`),
+                name:
+                  (typeof rec["name"] === "string" && rec["name"].trim()) ||
+                  `Episode ${list.length + 1}`,
+                url,
+                stalkerCmd: epCmd,
+              });
+              seasonMap.set(seasonNum, list);
+            }
+          }
         }
-        if (!eps.length && !s.cover && !s.name) continue;
-        const group = groupName(s.genres, seriesGenres);
+
         series.push({
-          id: String(s.id ?? s.name),
-          name: s.name || `Series ${s.id ?? ""}`.trim(),
+          id: sid,
+          name,
           ...(group ? { group } : {}),
-          ...(s.cover ? { logo: s.cover } : {}),
+          ...(logo ? { logo } : {}),
           seasons: [...seasonMap.entries()]
             .map(([season, episodes]) => ({ season, name: `Season ${season}`, episodes }))
             .sort((a, b) => a.season - b.season),
+          stalkerOrigin: "series",
         });
       }
     } catch {
       // optional
     }
 
-    return { movies, series };
+    return {
+      movies,
+      series,
+      token: session.token,
+      endpoint: session.endpoint,
+      isFullStalkerPortal: session.isFullStalkerPortal,
+    };
+  });
+
+export const fetchStalkerSeriesEpisodes = createServerFn({ method: "POST" })
+  .validator(
+    (
+      data: StalkerSessionInput & {
+        seriesId: string;
+        origin?: "vod" | "series";
+      },
+    ) => {
+      const base = validateStalkerInput(data);
+      const seriesId = clean(data.seriesId);
+      if (!seriesId) throw new Error("Series id is required.");
+      return {
+        ...base,
+        seriesId,
+        origin: data.origin === "vod" ? ("vod" as const) : ("series" as const),
+      };
+    },
+  )
+  .handler(async ({ data }) => {
+    const session = await resolveOrReuseStalkerSession(data);
+    const type = data.origin;
+    const movieId = type === "vod" ? data.seriesId : data.seriesId.split(":")[0] || data.seriesId;
+
+    const seasonRows = await fetchStalkerPagedList(session, type, { movie_id: movieId }, 5);
+    const seasons: SeriesSeason[] = [];
+
+    for (let idx = 0; idx < seasonRows.length; idx++) {
+      const sRow = seasonRows[idx]!;
+      const seasonNum = Number(sRow["season_number"] ?? sRow["season"] ?? idx + 1) || idx + 1;
+      const seasonName =
+        (typeof sRow["name"] === "string" && sRow["name"].trim()) || `Season ${seasonNum}`;
+      const episodes: SeriesEpisode[] = [];
+
+      if (type === "vod" && sRow["is_season"] === true && sRow["id"] != null) {
+        const epRes = await stalkerSessionRequest(session, {
+          type: "vod",
+          action: "get_ordered_list",
+          movie_id: String(sRow["video_id"] ?? movieId),
+          season_id: String(sRow["id"]),
+          p: 1,
+        });
+        const epJs = (epRes.json as { js?: { data?: unknown[] } | unknown[] } | undefined)?.js;
+        const epRows = Array.isArray(epJs)
+          ? epJs
+          : epJs && typeof epJs === "object" && Array.isArray(epJs.data)
+            ? epJs.data
+            : [];
+        for (let eIdx = 0; eIdx < epRows.length; eIdx++) {
+          const ep = epRows[eIdx] as Record<string, unknown>;
+          const epCmd = readRawCmd(ep);
+          if (!epCmd) continue;
+          const url = resolveStalkerPlaybackUrl(session.endpoint, epCmd, epCmd);
+          if (!url) continue;
+          episodes.push({
+            id: String(ep["id"] ?? `${data.seriesId}-${seasonNum}-${eIdx + 1}`),
+            name:
+              (typeof ep["name"] === "string" && ep["name"].trim()) ||
+              `Episode ${ep["series_number"] ?? eIdx + 1}`,
+            url,
+            stalkerCmd: epCmd,
+          });
+        }
+      } else if (Array.isArray(sRow["series"])) {
+        const cmd = readRawCmd(sRow);
+        const url = cmd
+          ? resolveStalkerPlaybackUrl(session.endpoint, cmd, cmd)
+          : normalizeStalkerPlaybackCommand(cmd);
+        for (const epVal of sRow["series"] as unknown[]) {
+          const epNum = Number(epVal);
+          if (!Number.isFinite(epNum) || !cmd) continue;
+          episodes.push({
+            id: `${data.seriesId}-s${seasonNum}-e${epNum}`,
+            name: `Episode ${epNum}`,
+            url: url || cmd,
+            stalkerCmd: cmd,
+            stalkerSeriesEpisode: epNum,
+          });
+        }
+      }
+
+      if (episodes.length > 0) {
+        seasons.push({ season: seasonNum, name: seasonName, episodes });
+      }
+    }
+
+    seasons.sort((a, b) => a.season - b.season);
+    return { seriesId: data.seriesId, seasons, token: session.token };
   });

@@ -30,7 +30,7 @@ import {
   XCircle,
 } from "lucide-react";
 
-import { ChannelPlayer } from "@/components/ChannelPlayer";
+import { ChannelPlayer, type StalkerProxyAuth } from "@/components/ChannelPlayer";
 import { VodSection } from "@/components/VodSection";
 import { Badge, Button, Input, Panel, Spinner, Textarea } from "@/components/ui/primitives";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -54,15 +54,18 @@ import {
 import { deleteDraft, listDrafts, saveDraft, type Draft } from "@/lib/draft.functions";
 import {
   checkXtreamAccount,
+  fetchStalkerSeriesEpisodes,
   fetchStalkerVod,
   fetchXtreamSeriesEpisodes,
   fetchXtreamVod,
   loginStalker,
   loginXtream,
+  resolveStalkerStream,
   type SeriesItem,
   type SeriesSeason,
   type VodItem,
 } from "@/lib/panel.functions";
+import { deriveStalkerDeviceIdsFromMac, normalizeStalkerMacAddress } from "@/lib/stalker";
 import {
   copyToClipboard,
   downloadFile,
@@ -122,9 +125,13 @@ type ProviderCreds =
       type: "stalker";
       server: string;
       mac: string;
+      token?: string;
+      isFullStalkerPortal?: boolean;
       serialNumber?: string;
       deviceId1?: string;
       deviceId2?: string;
+      username?: string;
+      password?: string;
     };
 
 function providerMeta(creds: ProviderCreds): Record<string, string> {
@@ -163,9 +170,11 @@ function Dashboard() {
   const xtreamLogin = useServerFn(loginXtream);
   const xtreamCheck = useServerFn(checkXtreamAccount);
   const stalkerLogin = useServerFn(loginStalker);
+  const stalkerResolveStream = useServerFn(resolveStalkerStream);
   const xtreamVod = useServerFn(fetchXtreamVod);
   const stalkerVod = useServerFn(fetchStalkerVod);
   const xtreamSeriesEpisodes = useServerFn(fetchXtreamSeriesEpisodes);
+  const stalkerSeriesEpisodes = useServerFn(fetchStalkerSeriesEpisodes);
 
   const [channels, setChannels] = useState<Channel[]>([]);
   const [issues, setIssues] = useState<ParseIssue[]>([]);
@@ -182,6 +191,7 @@ function Dashboard() {
   const [workingOnly, setWorkingOnly] = useState(true);
   const [saved, setSaved] = useState<SavedPlaylist[]>([]);
   const [playing, setPlaying] = useState<Channel | null>(null);
+  const [playingProxy, setPlayingProxy] = useState<StalkerProxyAuth | null>(null);
   const [groupExportBusy, setGroupExportBusy] = useState(false);
   const [groupExportOpen, setGroupExportOpen] = useState(true);
   const [savePlaylistOpen, setSavePlaylistOpen] = useState(true);
@@ -208,6 +218,8 @@ function Dashboard() {
   const [stalkerSerial, setStalkerSerial] = useState("");
   const [stalkerDeviceId1, setStalkerDeviceId1] = useState("");
   const [stalkerDeviceId2, setStalkerDeviceId2] = useState("");
+  const [stalkerUsername, setStalkerUsername] = useState("");
+  const [stalkerPassword, setStalkerPassword] = useState("");
   const [movies, setMovies] = useState<VodItem[]>([]);
   const [series, setSeries] = useState<SeriesItem[]>([]);
   const [providerCreds, setProviderCreds] = useState<ProviderCreds | null>(null);
@@ -472,61 +484,94 @@ function Dashboard() {
     server: string,
     mac: string,
     replace: boolean,
-    identity?: { serialNumber?: string; deviceId1?: string; deviceId2?: string },
+    identity?: {
+      serialNumber?: string;
+      deviceId1?: string;
+      deviceId2?: string;
+      username?: string;
+      password?: string;
+    },
   ) {
+    const normalizedMac = normalizeStalkerMacAddress(mac);
+    if (!normalizedMac) {
+      notify("error", "Enter a valid MAC address (e.g. 00:1A:79:XX:XX:XX).");
+      return;
+    }
     setBusy(true);
     const serialNumber = (identity?.serialNumber ?? "").trim();
     const deviceId1 = (identity?.deviceId1 ?? "").trim();
     const deviceId2 = (identity?.deviceId2 ?? "").trim();
+    const username = (identity?.username ?? "").trim();
+    const password = identity?.password ?? "";
     const cleanIdentity = {
       ...(serialNumber ? { serialNumber } : {}),
       ...(deviceId1 ? { deviceId1 } : {}),
       ...(deviceId2 ? { deviceId2 } : {}),
+      ...(username ? { username } : {}),
+      ...(password ? { password } : {}),
     };
     try {
       const res = await stalkerLogin({
         data: {
           server,
-          mac,
-          serialNumber,
-          deviceId1,
-          deviceId2,
+          mac: normalizedMac,
+          ...cleanIdentity,
         },
       });
-      const parsed = parseM3U(res.text);
-      const parsedChannels = parsed.channels.map((c, i) => ({ ...c, id: `stalker-${i}` }));
+      const stalkerChannels: Channel[] =
+        Array.isArray(res.channels) && res.channels.length > 0
+          ? res.channels.map((ch, i) => ({
+              id: `stalker-${ch.id || i}`,
+              name: ch.name,
+              url: ch.url,
+              ...(ch.group ? { group: ch.group } : {}),
+              ...(ch.logo ? { logo: ch.logo } : {}),
+              ...(ch.tvgId ? { tvgId: ch.tvgId } : {}),
+              stalkerCmd: ch.cmd,
+              stalkerType: "itv" as const,
+              ...(ch.requiresCreateLink ? { requiresCreateLink: true } : {}),
+            }))
+          : parseM3U(res.text).channels.map((c, i) => ({ ...c, id: `stalker-${i}` }));
+
       setChannels((prev) => {
-        const seen = new Set(replace ? [] : prev.map((c) => c.url));
+        const seen = new Set(replace ? [] : prev.map((c) => `${c.id}|${c.url}`));
         const merged = replace ? [] : prev;
-        return [...merged, ...parsedChannels.filter((c) => !seen.has(c.url))];
+        return [...merged, ...stalkerChannels.filter((c) => !seen.has(`${c.id}|${c.url}`))];
       });
-      const errors = parsed.issues.filter((i) => i.severity === "error").length;
       const source = {
         id: `stalker-${Date.now()}`,
         label: `Stalker · ${new URL(res.finalUrl).hostname}`,
         channels: res.count,
-        errors,
+        errors: 0,
       };
       setSources((prev) => (replace ? [source] : [...prev, source]));
-      setProviderCreds({
+      const nextCreds: ProviderCreds = {
         type: "stalker",
         server: res.finalUrl,
-        mac,
+        mac: normalizedMac,
+        ...(res.token ? { token: res.token } : {}),
+        isFullStalkerPortal: res.isFullStalkerPortal,
         ...cleanIdentity,
-      });
+      };
+      setProviderCreds(nextCreds);
       notify("ok", `Loaded ${res.count} channels from Stalker Portal.`);
       try {
         const vod = await stalkerVod({
           data: {
-            server,
-            mac,
-            serialNumber,
-            deviceId1,
-            deviceId2,
+            server: res.finalUrl,
+            mac: normalizedMac,
+            ...(res.token ? { token: res.token } : {}),
+            isFullStalkerPortal: res.isFullStalkerPortal,
+            ...cleanIdentity,
           },
         });
         setMovies(vod.movies);
         setSeries(vod.series);
+        if (vod.token && vod.token !== res.token) {
+          setProviderCreds((prev) =>
+            prev?.type === "stalker" ? { ...prev, token: vod.token } : prev,
+          );
+        }
       } catch {
         // VOD/series are optional — live channels still work without them.
       }
@@ -542,16 +587,142 @@ function Dashboard() {
       notify("error", "Server URL and MAC address are required.");
       return;
     }
-    void runStalker(stalkerServer, stalkerMac, false, {
+    const normalizedMac = normalizeStalkerMacAddress(stalkerMac);
+    if (normalizedMac) setStalkerMac(normalizedMac);
+    void runStalker(stalkerServer, normalizedMac ?? stalkerMac, false, {
       serialNumber: stalkerSerial,
       deviceId1: stalkerDeviceId1,
       deviceId2: stalkerDeviceId2,
+      username: stalkerUsername,
+      password: stalkerPassword,
     });
+  }
+
+  async function handleDeriveStalkerDeviceIds() {
+    const derived = await deriveStalkerDeviceIdsFromMac(stalkerMac);
+    if (!derived) {
+      notify("error", "Enter a valid MAC address first to derive Device IDs.");
+      return;
+    }
+    setStalkerDeviceId1(derived.deviceId1);
+    setStalkerDeviceId2(derived.deviceId2);
+    notify("ok", "Derived Device ID 1 & 2 from MAC address.");
+  }
+
+  const resolveStalkerPlayback = useCallback(
+    async (
+      c: Channel,
+    ): Promise<{ channel: Channel; stalkerProxy?: StalkerProxyAuth | null } | null> => {
+      if (providerCreds?.type !== "stalker" || !c.stalkerCmd) {
+        return { channel: c, stalkerProxy: null };
+      }
+      try {
+        const res = await stalkerResolveStream({
+          data: {
+            server: providerCreds.server,
+            mac: providerCreds.mac,
+            ...(providerCreds.token ? { token: providerCreds.token } : {}),
+            ...(providerCreds.isFullStalkerPortal !== undefined
+              ? { isFullStalkerPortal: providerCreds.isFullStalkerPortal }
+              : {}),
+            ...(providerCreds.serialNumber ? { serialNumber: providerCreds.serialNumber } : {}),
+            ...(providerCreds.deviceId1 ? { deviceId1: providerCreds.deviceId1 } : {}),
+            ...(providerCreds.deviceId2 ? { deviceId2: providerCreds.deviceId2 } : {}),
+            ...(providerCreds.username ? { username: providerCreds.username } : {}),
+            ...(providerCreds.password ? { password: providerCreds.password } : {}),
+            cmd: c.stalkerCmd,
+            type: c.stalkerType ?? "itv",
+            ...(c.stalkerMovieId ? { movieId: c.stalkerMovieId } : {}),
+            ...(c.stalkerHasFiles ? { hasFiles: c.stalkerHasFiles } : {}),
+            ...(c.stalkerSeriesEpisode !== undefined
+              ? { seriesEpisode: c.stalkerSeriesEpisode }
+              : {}),
+            ...(c.requiresCreateLink === false
+              ? { useHttpTmpLink: false, useLoadBalancing: false }
+              : {}),
+          },
+        });
+        if (res.token && res.token !== providerCreds.token) {
+          setProviderCreds((prev) =>
+            prev?.type === "stalker"
+              ? {
+                  ...prev,
+                  token: res.token,
+                  server: res.endpoint,
+                  isFullStalkerPortal: res.isFullStalkerPortal,
+                }
+              : prev,
+          );
+        }
+        const origin = (() => {
+          try {
+            return new URL(res.endpoint).origin;
+          } catch {
+            return undefined;
+          }
+        })();
+        const stalkerProxy: StalkerProxyAuth | null = res.requiresHeaders
+          ? {
+              mac: providerCreds.mac,
+              ...(res.token ? { token: res.token } : {}),
+              ...(providerCreds.serialNumber ? { sn: providerCreds.serialNumber } : {}),
+              ...(origin ? { origin } : {}),
+            }
+          : null;
+        return {
+          channel: { ...c, url: res.url },
+          stalkerProxy,
+        };
+      } catch (e) {
+        notify("error", e instanceof Error ? e.message : "Could not resolve Stalker stream link.");
+        return null;
+      }
+    },
+    [providerCreds, stalkerResolveStream, notify],
+  );
+
+  function playLiveChannel(c: Channel) {
+    if (providerCreds?.type === "stalker" && c.stalkerCmd) {
+      void (async () => {
+        const resolved = await resolveStalkerPlayback(c);
+        if (!resolved) return;
+        setPlayingProxy(resolved.stalkerProxy ?? null);
+        setPlaying(resolved.channel);
+      })();
+      return;
+    }
+    setPlayingProxy(null);
+    setPlaying(c);
   }
 
   const loadSeriesEpisodes = useCallback(
     async (s: SeriesItem): Promise<SeriesItem> => {
       try {
+        if (providerCreds?.type === "stalker") {
+          const { seasons, token } = await stalkerSeriesEpisodes({
+            data: {
+              server: providerCreds.server,
+              mac: providerCreds.mac,
+              ...(providerCreds.token ? { token: providerCreds.token } : {}),
+              ...(providerCreds.isFullStalkerPortal !== undefined
+                ? { isFullStalkerPortal: providerCreds.isFullStalkerPortal }
+                : {}),
+              ...(providerCreds.serialNumber ? { serialNumber: providerCreds.serialNumber } : {}),
+              ...(providerCreds.deviceId1 ? { deviceId1: providerCreds.deviceId1 } : {}),
+              ...(providerCreds.deviceId2 ? { deviceId2: providerCreds.deviceId2 } : {}),
+              ...(providerCreds.username ? { username: providerCreds.username } : {}),
+              ...(providerCreds.password ? { password: providerCreds.password } : {}),
+              seriesId: s.id,
+              origin: s.stalkerOrigin ?? "series",
+            },
+          });
+          if (token && token !== providerCreds.token) {
+            setProviderCreds((prev) => (prev?.type === "stalker" ? { ...prev, token } : prev));
+          }
+          const updated = { ...s, seasons };
+          setSeries((prev) => prev.map((x) => (x.id === s.id ? updated : x)));
+          return updated;
+        }
         const { seasons } = await xtreamSeriesEpisodes({
           data: {
             server: xtreamServer,
@@ -568,7 +739,15 @@ function Dashboard() {
         return s;
       }
     },
-    [notify, xtreamSeriesEpisodes, xtreamServer, xtreamUser, xtreamPass],
+    [
+      notify,
+      providerCreds,
+      stalkerSeriesEpisodes,
+      xtreamSeriesEpisodes,
+      xtreamServer,
+      xtreamUser,
+      xtreamPass,
+    ],
   );
 
   const saveChannelsToPlaylist = useCallback(
@@ -904,6 +1083,8 @@ function Dashboard() {
       setStalkerSerial(cred.serial ?? "");
       setStalkerDeviceId1(cred.deviceId1 ?? "");
       setStalkerDeviceId2(cred.deviceId2 ?? "");
+      setStalkerUsername(cred.username ?? "");
+      setStalkerPassword(cred.password ?? "");
       setSourceTab("stalker");
       notify("ok", "Detected a Stalker Portal MAC — fields filled in.");
     } else {
@@ -946,6 +1127,8 @@ function Dashboard() {
       const serialNumber = (cred.serial ?? "").trim();
       const deviceId1 = (cred.deviceId1 ?? "").trim();
       const deviceId2 = (cred.deviceId2 ?? "").trim();
+      const username = (cred.username ?? "").trim();
+      const password = cred.password ?? "";
       try {
         const res = await stalkerLogin({
           data: {
@@ -954,6 +1137,8 @@ function Dashboard() {
             ...(serialNumber ? { serialNumber } : {}),
             ...(deviceId1 ? { deviceId1 } : {}),
             ...(deviceId2 ? { deviceId2 } : {}),
+            ...(username ? { username } : {}),
+            ...(password ? { password } : {}),
           },
         });
         return {
@@ -1124,6 +1309,8 @@ function Dashboard() {
     setStalkerSerial("");
     setStalkerDeviceId1("");
     setStalkerDeviceId2("");
+    setStalkerUsername("");
+    setStalkerPassword("");
     // Auto Detect
     setAutoDetectText("");
     setDetectedList([]);
@@ -1155,15 +1342,10 @@ function Dashboard() {
             <span className="relative flex size-2">
               <span className="relative inline-flex size-2 rounded-full bg-primary" />
             </span>
-            <p className="text-xs font-medium text-primary">
-              Streamcheck · Live signal
-            </p>
+            <p className="text-xs font-medium text-primary">Streamcheck · Live signal</p>
           </div>
           <h1 className="mt-3 text-3xl font-semibold tracking-tight sm:text-5xl">
-            IPTV playlist{" "}
-            <span className="text-primary">
-              validator
-            </span>
+            IPTV playlist <span className="text-primary">validator</span>
           </h1>
           <p className="mt-3 max-w-xl text-sm text-muted-foreground sm:text-base">
             Import M3U links or files, check every channel strictly, then save and export a clean
@@ -1323,11 +1505,15 @@ function Dashboard() {
                     <Input
                       value={stalkerServer}
                       onChange={(e) => setStalkerServer(e.target.value)}
-                      placeholder="http://portal.example.com"
+                      placeholder="http://portal.example.com:8080/c"
                     />
                     <Input
                       value={stalkerMac}
                       onChange={(e) => setStalkerMac(e.target.value)}
+                      onBlur={() => {
+                        const normalized = normalizeStalkerMacAddress(stalkerMac);
+                        if (normalized) setStalkerMac(normalized);
+                      }}
                       placeholder="00:1A:79:XX:XX:XX"
                     />
                     <Input
@@ -1335,16 +1521,45 @@ function Dashboard() {
                       onChange={(e) => setStalkerSerial(e.target.value)}
                       placeholder="Serial number (optional)"
                     />
-                    <Input
-                      value={stalkerDeviceId1}
-                      onChange={(e) => setStalkerDeviceId1(e.target.value)}
-                      placeholder="Device ID 1 (optional)"
-                    />
-                    <Input
-                      value={stalkerDeviceId2}
-                      onChange={(e) => setStalkerDeviceId2(e.target.value)}
-                      placeholder="Device ID 2 (optional)"
-                    />
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] text-muted-foreground">
+                          Device binding (optional — only set if pinned on portal)
+                        </span>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          disabled={!normalizeStalkerMacAddress(stalkerMac)}
+                          onClick={() => void handleDeriveStalkerDeviceIds()}
+                        >
+                          Derive from MAC
+                        </Button>
+                      </div>
+                      <Input
+                        value={stalkerDeviceId1}
+                        onChange={(e) => setStalkerDeviceId1(e.target.value)}
+                        placeholder="Device ID 1 (optional)"
+                      />
+                      <Input
+                        value={stalkerDeviceId2}
+                        onChange={(e) => setStalkerDeviceId2(e.target.value)}
+                        placeholder="Device ID 2 (optional)"
+                      />
+                    </div>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <Input
+                        value={stalkerUsername}
+                        onChange={(e) => setStalkerUsername(e.target.value)}
+                        placeholder="Portal login (optional)"
+                      />
+                      <Input
+                        value={stalkerPassword}
+                        onChange={(e) => setStalkerPassword(e.target.value)}
+                        type="password"
+                        placeholder="Portal password (optional)"
+                      />
+                    </div>
                     <Button
                       variant="primary"
                       className="w-full"
@@ -1360,8 +1575,9 @@ function Dashboard() {
                       )}
                     </Button>
                     <p className="text-[11px] text-muted-foreground">
-                      Authenticates with the Stalker/Ministra portal using your MAC address,
-                      retrieves the channel list, and loads it into the workspace.
+                      Auto-discovers portal.php or stalker_portal/server/load.php, performs the
+                      MAG250 MAC handshake &amp; profile adoption, and loads live channels, movies,
+                      and series.
                     </p>
                   </div>
                 )}
@@ -1769,9 +1985,7 @@ function Dashboard() {
                   className="rounded-lg border border-border bg-surface/60 px-3 py-3 transition-colors hover:border-primary/40"
                 >
                   <div className="flex items-center justify-between">
-                    <dt className="text-xs font-medium text-muted-foreground">
-                      {s.label}
-                    </dt>
+                    <dt className="text-xs font-medium text-muted-foreground">{s.label}</dt>
                     <s.icon className={`size-4 ${s.iconClass}`} />
                   </div>
                   <dd className={`mt-2 font-display text-2xl font-semibold ${s.tone}`}>
@@ -1807,6 +2021,7 @@ function Dashboard() {
             series={series}
             loadSeriesEpisodes={loadSeriesEpisodes}
             onSave={saveChannelsToPlaylist}
+            resolvePlay={resolveStalkerPlayback}
           />
 
           <Panel
@@ -1937,9 +2152,9 @@ function Dashboard() {
                                 </Button>
                                 <Button
                                   size="sm"
-                                  variant={playing?.url === c.url ? "primary" : "secondary"}
+                                  variant={playing?.id === c.id ? "primary" : "secondary"}
                                   aria-label={`Play ${c.name}`}
-                                  onClick={() => setPlaying(c)}
+                                  onClick={() => playLiveChannel(c)}
                                 >
                                   <PlayCircle className="size-4" />
                                   Play
@@ -1980,7 +2195,15 @@ function Dashboard() {
 
             {playing && (
               <div ref={playerRef}>
-                <ChannelPlayer channel={playing} kind="live" onClose={() => setPlaying(null)} />
+                <ChannelPlayer
+                  channel={playing}
+                  kind="live"
+                  stalkerProxy={playingProxy}
+                  onClose={() => {
+                    setPlaying(null);
+                    setPlayingProxy(null);
+                  }}
+                />
               </div>
             )}
           </Panel>
