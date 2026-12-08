@@ -13,6 +13,7 @@ import {
   FileText,
   FileUp,
   Filter,
+  FolderKanban,
   Globe,
   Hourglass,
   KeyRound,
@@ -31,6 +32,7 @@ import {
 } from "lucide-react";
 
 import { ChannelPlayer, type StalkerProxyAuth } from "@/components/ChannelPlayer";
+import { PlaylistManager } from "@/components/PlaylistManager";
 import { VodSection } from "@/components/VodSection";
 import { Badge, Button, Input, Panel, Spinner, Textarea } from "@/components/ui/primitives";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -198,7 +200,9 @@ function Dashboard() {
   const [savedPlaylistsOpen, setSavedPlaylistsOpen] = useState(true);
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [draftBusy, setDraftBusy] = useState(false);
-  const [sourceTab, setSourceTab] = useState<"m3u" | "xtream" | "stalker" | "auto">("m3u");
+  const [sourceTab, setSourceTab] = useState<"m3u" | "xtream" | "stalker" | "auto" | "manage">(
+    "m3u",
+  );
   const [autoDetectText, setAutoDetectText] = useState("");
   const [detectedList, setDetectedList] = useState<DetectedCredential[]>([]);
   const [credStatus, setCredStatus] = useState<Record<string, CredStatus>>({});
@@ -772,6 +776,26 @@ function Dashboard() {
       }
     },
     [playlistName, saveSaved, loadSaved, notify, sources, providerCreds],
+  );
+
+  const saveManagedPlaylist = useCallback(
+    async (name: string, items: Channel[]) => {
+      try {
+        const entry = await saveSaved({
+          data: {
+            name,
+            channels: items,
+            source: sources.map((s) => s.label).join(", ") || "Managed playlist",
+            ...(providerCreds ? providerMeta(providerCreds) : {}),
+          },
+        });
+        await loadSaved();
+        notify("ok", `Saved "${entry.name}" with ${items.length} channels.`);
+      } catch (e) {
+        notify("error", e instanceof Error ? e.message : "Could not save the playlist.");
+      }
+    },
+    [saveSaved, loadSaved, notify, sources, providerCreds],
   );
 
   async function validate(target: Channel[]) {
@@ -1370,8 +1394,12 @@ function Dashboard() {
         <div className="min-w-0 space-y-5">
           <div ref={sourcesRef}>
             <Panel
-              title="Add sources"
-              subtitle="Import from M3U links, Xtream Codes, or Stalker Portal."
+              title={sourceTab === "manage" ? "Manage loaded playlist" : "Add sources"}
+              subtitle={
+                sourceTab === "manage"
+                  ? "Modify groups, add or edit channel data, rename or merge categories, and generate your final M3U file."
+                  : "Import from M3U links, Xtream Codes, or Stalker Portal."
+              }
             >
               <div className="space-y-4">
                 <div className="flex overflow-x-auto rounded-lg border border-border bg-background/40 p-1 shadow-inner">
@@ -1381,6 +1409,7 @@ function Dashboard() {
                       { key: "xtream", label: "Xtream Codes", Icon: KeyRound },
                       { key: "stalker", label: "Stalker Portal", Icon: Router },
                       { key: "auto", label: "Auto Detect", Icon: Sparkles },
+                      { key: "manage", label: "Manage Playlist", Icon: FolderKanban },
                     ] as const
                   ).map((t) => (
                     <button
@@ -1394,6 +1423,11 @@ function Dashboard() {
                     >
                       <t.Icon className="size-3.5" />
                       {t.label}
+                      {t.key === "manage" && channels.length > 0 && (
+                        <span className="font-mono text-[11px] opacity-80 tabular-nums">
+                          ({channels.length.toLocaleString()})
+                        </span>
+                      )}
                     </button>
                   ))}
                 </div>
@@ -1866,7 +1900,22 @@ function Dashboard() {
                   </div>
                 )}
 
-                {sources.length > 0 && (
+                {sourceTab === "manage" && (
+                  <PlaylistManager
+                    channels={channels}
+                    onChangeChannels={setChannels}
+                    checks={checks}
+                    playlistName={playlistName}
+                    onChangePlaylistName={setPlaylistName}
+                    onPlayChannel={playLiveChannel}
+                    {...(playing ? { playingId: playing.id } : {})}
+                    onSavePlaylist={saveManagedPlaylist}
+                    onGoToImport={() => setSourceTab("m3u")}
+                    onNotify={notify}
+                  />
+                )}
+
+                {sources.length > 0 && sourceTab !== "manage" && (
                   <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border">
                     {sources.map((s) => (
                       <li

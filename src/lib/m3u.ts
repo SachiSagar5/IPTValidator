@@ -186,18 +186,28 @@ export function parseUrlList(text: string): string[] {
     .filter((l) => l && !l.startsWith("#") && URL_RE.test(l));
 }
 
-export function buildM3U(channels: Channel[]): string {
-  const out = ["#EXTM3U"];
+function cleanM3uAttr(value: string): string {
+  return value
+    .replace(/[\r\n]+/g, " ")
+    .replace(/"/g, "'")
+    .trim();
+}
+
+export function buildM3U(channels: Channel[], options?: { epgUrl?: string }): string {
+  const epg = options?.epgUrl ? cleanM3uAttr(options.epgUrl) : "";
+  const out = [epg ? `#EXTM3U url-tvg="${epg}"` : "#EXTM3U"];
   for (const c of channels) {
     const attrs = [
-      c.tvgId ? `tvg-id="${c.tvgId}"` : "",
-      c.logo ? `tvg-logo="${c.logo}"` : "",
-      c.group ? `group-title="${c.group}"` : "",
+      c.tvgId ? `tvg-id="${cleanM3uAttr(c.tvgId)}"` : "",
+      c.logo ? `tvg-logo="${cleanM3uAttr(c.logo)}"` : "",
+      c.group ? `group-title="${cleanM3uAttr(c.group)}"` : "",
     ]
       .filter(Boolean)
       .join(" ");
-    out.push(`#EXTINF:${c.duration ?? "-1"}${attrs ? " " + attrs : ""},${c.name}`);
-    out.push(c.url);
+    const name = c.name.replace(/[\r\n]+/g, " ").trim() || "Unnamed channel";
+    const duration = (c.duration ?? "-1").replace(/[\r\n\s]+/g, "") || "-1";
+    out.push(`#EXTINF:${duration}${attrs ? " " + attrs : ""},${name}`);
+    out.push(c.url.trim());
   }
   return out.join("\n") + "\n";
 }
