@@ -1166,7 +1166,7 @@ export async function fetchStalkerItvChannels(
     const allRes = await stalkerSessionRequest(
       session,
       { type: "itv", action: "get_all_channels" },
-      25_000,
+      60_000,
     );
     const data = unwrapStalkerRows(allRes.json);
     if (data.length > 0) {
@@ -1179,9 +1179,9 @@ export async function fetchStalkerItvChannels(
 
   // 2. Fallback: paginated get_ordered_list (matching iptvnator crawlOrderedPages)
   if (rawRows.length === 0) {
-    const MAX_CHANNELS = 15_000;
-    const MAX_PAGES = 120;
-    const CONCURRENCY = 4;
+    const MAX_CHANNELS = 50_000;
+    const MAX_PAGES = 2_000;
+    const CONCURRENCY = 6;
 
     const firstRes = await stalkerSessionRequest(session, {
       type: "itv",
@@ -1209,7 +1209,7 @@ export async function fetchStalkerItvChannels(
       const collect = (page: Record<string, unknown>[]): number => {
         let added = 0;
         for (const item of page) {
-          const id = firstNonBlankId(item["id"], item["stream_id"]);
+          const id = firstNonBlankId(item["id"], item["stream_id"], extractRawCmd(item));
           if (!id || seen.has(id)) continue;
           seen.add(id);
           rawRows.push(item);
@@ -1237,16 +1237,15 @@ export async function fetchStalkerItvChannels(
             }).catch(() => null),
           ),
         );
-        let reachedEnd = false;
+        let batchAdded = 0;
+        let succeededPages = 0;
         for (const res of results) {
           if (!res) continue;
+          succeededPages++;
           const pageItems = unwrapStalkerRows(res.json);
-          if (collect(pageItems) === 0) {
-            reachedEnd = true;
-            break;
-          }
+          batchAdded += collect(pageItems);
         }
-        if (reachedEnd) break;
+        if (succeededPages > 0 && batchAdded === 0) break;
       }
     }
   }
@@ -1255,9 +1254,10 @@ export async function fetchStalkerItvChannels(
   const seenIds = new Set<string>();
 
   for (const row of rawRows) {
-    const id = firstNonBlankId(row["id"], row["stream_id"], row["number"]);
-    if (id && seenIds.has(id)) continue;
-    if (id) seenIds.add(id);
+    const uniqueKey = firstNonBlankId(row["id"], row["stream_id"]);
+    if (uniqueKey && seenIds.has(uniqueKey)) continue;
+    if (uniqueKey) seenIds.add(uniqueKey);
+    const id = uniqueKey || firstNonBlankId(row["number"]);
 
     const cmd = extractRawCmd(row);
     if (!cmd) continue;

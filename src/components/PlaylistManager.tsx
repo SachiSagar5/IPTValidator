@@ -37,6 +37,7 @@ const UNGROUPED_KEY = "__ungrouped__";
 const UNGROUPED_LABEL = "Ungrouped";
 const ALL_GROUPS_KEY = "__all__";
 const PAGE_SIZE = 50;
+const STREAM_URL_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/.+$/;
 
 type ManagerSnapshot = {
   channels: Channel[];
@@ -97,6 +98,29 @@ function toChannelWithGroup(ch: Channel, nextGroupKey: string): Channel {
   return { ...ch, group: nextGroupKey };
 }
 
+function reorderChannelsByGroupOrder(list: Channel[], order: string[]): Channel[] {
+  const buckets = new Map<string, Channel[]>();
+  for (const ch of list) {
+    const key = groupKeyOf(ch.group);
+    const bucket = buckets.get(key);
+    if (bucket) bucket.push(ch);
+    else buckets.set(key, [ch]);
+  }
+  const ordered: Channel[] = [];
+  const emitted = new Set<string>();
+  for (const key of order) {
+    const bucket = buckets.get(key);
+    if (bucket) {
+      ordered.push(...bucket);
+      emitted.add(key);
+    }
+  }
+  for (const [key, bucket] of buckets) {
+    if (!emitted.has(key)) ordered.push(...bucket);
+  }
+  return ordered;
+}
+
 export function PlaylistManager({
   channels,
   onChangeChannels,
@@ -137,7 +161,7 @@ export function PlaylistManager({
   const [quickMergeKey, setQuickMergeKey] = useState<string | null>(null);
   const [quickMergeTarget, setQuickMergeTarget] = useState("");
   const [mergeTargetName, setMergeTargetName] = useState("");
-  const [mergeDedupe, setMergeDedupe] = useState(true);
+  const [mergeDedupe, setMergeDedupe] = useState(false);
 
   // Channel pane UI state
   const [channelSearch, setChannelSearch] = useState("");
@@ -170,8 +194,9 @@ export function PlaylistManager({
   const [epgUrl, setEpgUrl] = useState("");
   const [exportExcludeHidden, setExportExcludeHidden] = useState(true);
   const [exportWorkingOnly, setExportWorkingOnly] = useState(false);
-  const [exportDedupeUrls, setExportDedupeUrls] = useState(true);
+  const [exportDedupeUrls, setExportDedupeUrls] = useState(false);
   const [showPreview, setShowPreview] = useState(false);
+  const [showFullPreview, setShowFullPreview] = useState(false);
   const [savingLibrary, setSavingLibrary] = useState(false);
 
   const hasCheckedChannels = useMemo(() => Object.keys(checks).length > 0, [checks]);
@@ -311,11 +336,20 @@ export function PlaylistManager({
   const finalExport = useMemo(() => {
     const excludedSet = new Set(excludedGroups);
     const byGroup = new Map<string, Channel[]>();
+    let skippedHidden = 0;
+    let skippedNonWorking = 0;
+    let skippedDupes = 0;
 
     for (const c of channels) {
       const key = groupKeyOf(c.group);
-      if (exportExcludeHidden && excludedSet.has(key)) continue;
-      if (exportWorkingOnly && checks[c.url]?.status !== "ok") continue;
+      if (exportExcludeHidden && excludedSet.has(key)) {
+        skippedHidden += 1;
+        continue;
+      }
+      if (exportWorkingOnly && checks[c.url]?.status !== "ok") {
+        skippedNonWorking += 1;
+        continue;
+      }
       const arr = byGroup.get(key) ?? [];
       arr.push(c);
       byGroup.set(key, arr);
@@ -331,7 +365,10 @@ export function PlaylistManager({
       for (const ch of list) {
         if (exportDedupeUrls) {
           const normUrl = ch.url.trim();
-          if (seenUrls.has(normUrl)) continue;
+          if (seenUrls.has(normUrl)) {
+            skippedDupes += 1;
+            continue;
+          }
           seenUrls.add(normUrl);
         }
         ordered.push(ch);
@@ -354,6 +391,9 @@ export function PlaylistManager({
       groupCount: includedGroupKeys.size,
       m3uText,
       byteSize,
+      skippedHidden,
+      skippedNonWorking,
+      skippedDupes,
     };
   }, [
     channels,
@@ -370,13 +410,13 @@ export function PlaylistManager({
     if (!showPreview) return { text: "", totalLines: 0, truncated: false };
     const lines = finalExport.m3uText.split("\n");
     const maxLines = 120;
-    const truncated = lines.length > maxLines;
+    const truncated = !showFullPreview && lines.length > maxLines;
     return {
-      text: lines.slice(0, maxLines).join("\n"),
+      text: truncated ? lines.slice(0, maxLines).join("\n") : finalExport.m3uText,
       totalLines: lines.length,
       truncated,
     };
-  }, [finalExport.m3uText, showPreview]);
+  }, [finalExport.m3uText, showFullPreview, showPreview]);
 
   // ── Mutation helpers with Undo ─────────────────────────────────────────
 
@@ -637,6 +677,7 @@ export function PlaylistManager({
     const [moved] = next.splice(idx, 1);
     if (moved) next.splice(targetIdx, 0, moved);
     setGroupOrder(next);
+    onChangeChannels(reorderChannelsByGroupOrder(channels, next));
   }
 
   function sortGroups(by: "alpha" | "count") {
@@ -645,7 +686,9 @@ export function PlaylistManager({
       if (by === "alpha") return a.label.localeCompare(b.label);
       return b.total - a.total || a.label.localeCompare(b.label);
     });
-    setGroupOrder(sorted.map((g) => g.key));
+    const nextOrder = sorted.map((g) => g.key);
+    setGroupOrder(nextOrder);
+    onChangeChannels(reorderChannelsByGroupOrder(channels, nextOrder));
     onNotify("ok", by === "alpha" ? "Sorted groups A–Z." : "Sorted groups by channel count.");
   }
 
@@ -673,7 +716,7 @@ export function PlaylistManager({
       onNotify("error", "Enter a channel name.");
       return;
     }
-    if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/\S+$/.test(url)) {
+    if (!STREAM_URL_RE.test(url)) {
       onNotify("error", "Enter a valid stream URL (e.g. http:// or https://).");
       return;
     }
@@ -723,7 +766,7 @@ export function PlaylistManager({
         .replace(/\r\n?/g, "\n")
         .split("\n")
         .map((l) => l.trim())
-        .filter((l) => /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/\S+$/.test(l));
+        .filter((l) => STREAM_URL_RE.test(l));
       imported = lines.map((url, idx) => ({
         id: makeChannelId(),
         name: `Channel ${idx + 1}`,
@@ -774,7 +817,7 @@ export function PlaylistManager({
       onNotify("error", "Channel name cannot be empty.");
       return;
     }
-    if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/\S+$/.test(url)) {
+    if (!STREAM_URL_RE.test(url)) {
       onNotify("error", "Enter a valid stream URL.");
       return;
     }
@@ -924,10 +967,9 @@ export function PlaylistManager({
       onNotify("error", "No channels to save.");
       return;
     }
-    const name = playlistName.trim();
-    if (!name) {
-      onNotify("error", "Enter a playlist name before saving to library.");
-      return;
+    const name = playlistName.trim() || "Managed playlist";
+    if (!playlistName.trim()) {
+      onChangePlaylistName(name);
     }
     setSavingLibrary(true);
     try {
@@ -1424,7 +1466,11 @@ export function PlaylistManager({
                           className="h-7 px-2 text-[11px]"
                           disabled={!quickMergeTarget}
                           onClick={() =>
-                            mergeGroupsByKeys([g.key, quickMergeTarget], quickMergeTarget, true)
+                            mergeGroupsByKeys(
+                              [g.key, quickMergeTarget],
+                              quickMergeTarget,
+                              mergeDedupe,
+                            )
                           }
                         >
                           Merge
@@ -1998,11 +2044,51 @@ export function PlaylistManager({
           <div className="flex items-center gap-2 font-mono text-xs text-muted-foreground tabular-nums">
             <span>{finalExport.groupCount} groups</span>
             <span aria-hidden="true">·</span>
-            <span>{finalExport.channels.length.toLocaleString()} channels</span>
+            <span>
+              {finalExport.channels.length.toLocaleString()}
+              {finalExport.channels.length !== channels.length
+                ? ` / ${channels.length.toLocaleString()}`
+                : ""}{" "}
+              channels
+            </span>
             <span aria-hidden="true">·</span>
             <span>{formatByteSize(finalExport.byteSize)}</span>
           </div>
         </div>
+
+        {finalExport.channels.length < channels.length && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-foreground">
+            <span className="tabular-nums">
+              Exporting {finalExport.channels.length.toLocaleString()} of{" "}
+              {channels.length.toLocaleString()} loaded channels (
+              {[
+                finalExport.skippedHidden > 0
+                  ? `${finalExport.skippedHidden.toLocaleString()} in hidden groups`
+                  : null,
+                finalExport.skippedDupes > 0
+                  ? `${finalExport.skippedDupes.toLocaleString()} duplicate URLs`
+                  : null,
+                finalExport.skippedNonWorking > 0
+                  ? `${finalExport.skippedNonWorking.toLocaleString()} not marked working`
+                  : null,
+              ]
+                .filter(Boolean)
+                .join(", ")}
+              ).
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setExportExcludeHidden(false);
+                setExportDedupeUrls(false);
+                setExportWorkingOnly(false);
+              }}
+              className="shrink-0 font-medium text-primary underline-offset-2 hover:underline"
+            >
+              Export all {channels.length.toLocaleString()}
+            </button>
+          </div>
+        )}
 
         <div className="grid gap-2.5 sm:grid-cols-2">
           <div>
@@ -2093,7 +2179,12 @@ export function PlaylistManager({
             variant="ghost"
             className="whitespace-nowrap"
             disabled={finalExport.channels.length === 0}
-            onClick={() => setShowPreview((v) => !v)}
+            onClick={() => {
+              setShowPreview((v) => {
+                if (v) setShowFullPreview(false);
+                return !v;
+              });
+            }}
           >
             <Code2 className="size-3.5" />
             {showPreview ? "Hide preview" : "Preview M3U"}
@@ -2102,15 +2193,42 @@ export function PlaylistManager({
 
         {showPreview && (
           <div className="overflow-hidden rounded-md border border-border bg-background">
-            <div className="flex items-center justify-between border-b border-border bg-surface px-3 py-1.5 text-[11px] text-muted-foreground tabular-nums">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface px-3 py-1.5 text-[11px] text-muted-foreground tabular-nums">
               <span className="font-mono">
                 {safeFileName(playlistName.trim() || "managed-playlist", "m3u")}
               </span>
-              <span>
-                {previewLines.truncated
-                  ? `Showing first 120 of ${previewLines.totalLines.toLocaleString()} lines`
-                  : `${previewLines.totalLines.toLocaleString()} lines`}
-              </span>
+              <div className="flex flex-wrap items-center gap-3">
+                <span>
+                  {previewLines.truncated
+                    ? `Previewing first 120 of ${previewLines.totalLines.toLocaleString()} lines (Download & Copy include all ${finalExport.channels.length.toLocaleString()} channels)`
+                    : `Showing all ${previewLines.totalLines.toLocaleString()} lines (${finalExport.channels.length.toLocaleString()} channels)`}
+                </span>
+                {previewLines.truncated && (
+                  <button
+                    type="button"
+                    onClick={() => setShowFullPreview(true)}
+                    className="font-medium text-primary underline-offset-2 hover:underline"
+                  >
+                    Show all lines
+                  </button>
+                )}
+                {showFullPreview && previewLines.totalLines > 120 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowFullPreview(false)}
+                    className="font-medium text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+                  >
+                    Collapse preview
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void handleCopyFinalM3u()}
+                  className="font-medium text-foreground underline-offset-2 hover:underline"
+                >
+                  Copy full M3U
+                </button>
+              </div>
             </div>
             <pre className="max-h-64 overflow-auto p-3 font-mono text-[11px] leading-relaxed text-foreground/90">
               {previewLines.text}

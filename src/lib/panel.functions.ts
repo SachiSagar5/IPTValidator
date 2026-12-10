@@ -42,7 +42,7 @@ async function withTimeout<T>(ms: number, fn: (signal: AbortSignal) => Promise<T
 
 async function fetchJson<T = unknown>(url: URL, headers?: Record<string, string>): Promise<T> {
   const request = (extra: Record<string, string>) =>
-    withTimeout(20_000, (signal) =>
+    withTimeout(60_000, (signal) =>
       fetch(url.toString(), {
         signal,
         redirect: "follow",
@@ -106,31 +106,66 @@ type XtreamStream = {
   category_ids?: number[];
 };
 
-function buildXtreamM3u(
+function cleanAttr(v: string): string {
+  return v
+    .replace(/[\r\n]+/g, " ")
+    .replace(/"/g, "'")
+    .trim();
+}
+
+function buildXtreamChannels(
   server: string,
   username: string,
   password: string,
   streams: XtreamStream[],
   categoryMap: Map<string, string>,
-): string {
+) {
   const base = server.replace(/\/+$/, "");
-  const lines = ["#EXTM3U"];
-  for (const s of streams) {
+  const out: {
+    id: string;
+    name: string;
+    url: string;
+    group?: string;
+    logo?: string;
+    tvgId?: string;
+  }[] = [];
+  for (let i = 0; i < streams.length; i++) {
+    const s = streams[i]!;
     if (!s.stream_id) continue;
     const streamUrl = `${base}/live/${username}/${password}/${s.stream_id}`;
-    const group = s.category_id ? (categoryMap.get(s.category_id) ?? "") : "";
-    const logo = s.stream_icon || "";
-    const tvgId = s.epg_channel_id || "";
-    const name = s.name || `Stream ${s.stream_id}`;
+    const group =
+      s.category_id && categoryMap.get(String(s.category_id))
+        ? categoryMap.get(String(s.category_id))!
+        : Array.isArray(s.category_ids)
+          ? s.category_ids.map((cid) => categoryMap.get(String(cid))).find(Boolean)
+          : undefined;
+    const logo = s.stream_icon?.trim() || undefined;
+    const tvgId = s.epg_channel_id?.trim() || undefined;
+    const name = (s.name ?? "").replace(/[\r\n]+/g, " ").trim() || `Stream ${s.stream_id}`;
+    out.push({
+      id: `xtream-${s.stream_id}-${i}`,
+      name,
+      url: streamUrl,
+      ...(group ? { group } : {}),
+      ...(logo ? { logo } : {}),
+      ...(tvgId ? { tvgId } : {}),
+    });
+  }
+  return out;
+}
+
+function buildXtreamM3u(channels: ReturnType<typeof buildXtreamChannels>): string {
+  const lines = ["#EXTM3U"];
+  for (const ch of channels) {
     const attrs = [
-      tvgId ? `tvg-id="${tvgId}"` : "",
-      logo ? `tvg-logo="${logo}"` : "",
-      group ? `group-title="${group}"` : "",
+      ch.tvgId ? `tvg-id="${cleanAttr(ch.tvgId)}"` : "",
+      ch.logo ? `tvg-logo="${cleanAttr(ch.logo)}"` : "",
+      ch.group ? `group-title="${cleanAttr(ch.group)}"` : "",
     ]
       .filter(Boolean)
       .join(" ");
-    lines.push(`#EXTINF:-1${attrs ? " " + attrs : ""},${name}`);
-    lines.push(streamUrl);
+    lines.push(`#EXTINF:-1${attrs ? " " + attrs : ""},${ch.name}`);
+    lines.push(ch.url);
   }
   return lines.join("\n") + "\n";
 }
@@ -188,9 +223,10 @@ export const loginXtream = createServerFn({ method: "POST" })
       throw new Error("No live streams found on this account.");
     }
 
-    // 4. Build M3U and return
-    const text = buildXtreamM3u(server, username, password, streams, categoryMap);
-    return { text, finalUrl: server, count: streams.length };
+    // 4. Build structured channels + M3U and return
+    const channels = buildXtreamChannels(server, username, password, streams, categoryMap);
+    const text = buildXtreamM3u(channels);
+    return { text, finalUrl: server, count: channels.length, channels };
   });
 
 export type XtreamAccountCheck = {
@@ -290,13 +326,14 @@ function buildStalkerM3u(channels: StalkerChannelRow[]): string {
   for (const ch of channels) {
     if (!ch.url) continue;
     const attrs = [
-      ch.tvgId ? `tvg-id="${ch.tvgId}"` : "",
-      ch.logo ? `tvg-logo="${ch.logo}"` : "",
-      ch.group ? `group-title="${ch.group}"` : "",
+      ch.tvgId ? `tvg-id="${cleanAttr(ch.tvgId)}"` : "",
+      ch.logo ? `tvg-logo="${cleanAttr(ch.logo)}"` : "",
+      ch.group ? `group-title="${cleanAttr(ch.group)}"` : "",
     ]
       .filter(Boolean)
       .join(" ");
-    lines.push(`#EXTINF:-1${attrs ? " " + attrs : ""},${ch.name}`);
+    const name = ch.name.replace(/[\r\n]+/g, " ").trim() || "Unnamed channel";
+    lines.push(`#EXTINF:-1${attrs ? " " + attrs : ""},${name}`);
     lines.push(ch.url);
   }
   return lines.join("\n") + "\n";
@@ -690,7 +727,7 @@ export const fetchStalkerVod = createServerFn({ method: "POST" })
 
     const vodCategories = await fetchStalkerCategories(session, "vod");
     try {
-      const items = await fetchStalkerPagedList(session, "vod", {}, 6);
+      const items = await fetchStalkerPagedList(session, "vod", {}, 30);
       for (const m of items) {
         const id = m["id"] != null ? String(m["id"]).trim() : "";
         const name =
@@ -745,7 +782,7 @@ export const fetchStalkerVod = createServerFn({ method: "POST" })
 
     const seriesCategories = await fetchStalkerCategories(session, "series");
     try {
-      const items = await fetchStalkerPagedList(session, "series", {}, 6);
+      const items = await fetchStalkerPagedList(session, "series", {}, 30);
       for (const s of items) {
         const id = s["id"] != null ? String(s["id"]).trim() : "";
         const name =

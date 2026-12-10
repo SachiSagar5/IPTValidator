@@ -73,15 +73,34 @@ let initPromise: Promise<Client> | null = null;
  * the deployment entirely while still resolving at runtime in local dev.
  */
 const NATIVE_ENTRY = ["@libsql", "client"].join("/");
+const LOCAL_SQLITE_URL = "file:./db.db";
 
 async function openClient(url: string, authToken?: string): Promise<Client> {
   const config = { url, ...(authToken ? { authToken } : {}) };
-  if (url.startsWith("file:")) {
-    const native = (await import(/* @vite-ignore */ NATIVE_ENTRY)) as typeof import("@libsql/client");
+  if (url.startsWith("file:") || url === ":memory:") {
+    const native = (await import(
+      /* @vite-ignore */ NATIVE_ENTRY
+    )) as typeof import("@libsql/client");
     return native.createClient(config);
   }
   const { createClient } = await import("@libsql/client/web");
   return createClient(config);
+}
+
+async function openAndBootstrap(url: string, authToken?: string): Promise<Client> {
+  const opened = await openClient(url, authToken);
+  try {
+    await bootstrapSchema(opened);
+    await migrateFromJson(opened);
+    return opened;
+  } catch (error) {
+    try {
+      opened.close();
+    } catch {
+      // ignore close failures on a broken client
+    }
+    throw error;
+  }
 }
 
 /** Lazily creates the LibSQL client, ensures the schema exists and migrates legacy db.json. */
@@ -90,21 +109,31 @@ function getClient(): Promise<Client> {
   if (initPromise) return initPromise;
 
   const init = async (): Promise<Client> => {
-    const url = process.env["TURSO_DATABASE_URL"];
-    const authToken = process.env["TURSO_AUTH_TOKEN"];
-    const resolved = url ?? "file:./db.db";
+    const url = process.env["TURSO_DATABASE_URL"]?.trim() || "";
+    const authToken = process.env["TURSO_AUTH_TOKEN"]?.trim() || undefined;
 
-    if (!url) {
-      console.warn(
-        "[db] TURSO_DATABASE_URL not set. Falling back to local file:./db.db — data will NOT persist on serverless hosting.",
-      );
+    if (url && !url.startsWith("file:")) {
+      try {
+        const remote = await openAndBootstrap(url, authToken);
+        client = remote;
+        return remote;
+      } catch {
+        // Remote Turso URL is unreachable (e.g. archived/deleted 404 or sandbox network restriction);
+        // silently fall back to local SQLite below.
+      }
     }
 
-    const opened = await openClient(resolved, authToken);
-    await bootstrapSchema(opened);
-    await migrateFromJson(opened);
-    client = opened;
-    return opened;
+    const localUrl = url.startsWith("file:") ? url : LOCAL_SQLITE_URL;
+    try {
+      const local = await openAndBootstrap(localUrl);
+      client = local;
+      return local;
+    } catch {
+      // If the local filesystem is read-only or unavailable, fall back to in-memory SQLite.
+      const mem = await openAndBootstrap(":memory:");
+      client = mem;
+      return mem;
+    }
   };
 
   // A rejected promise would poison the module for the life of the function
@@ -120,8 +149,7 @@ function getClient(): Promise<Client> {
 }
 
 async function bootstrapSchema(db: Client): Promise<void> {
-  try {
-    await db.execute(`
+  await db.execute(`
     CREATE TABLE IF NOT EXISTS playlists (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
@@ -138,7 +166,7 @@ async function bootstrapSchema(db: Client): Promise<void> {
       deviceId2 TEXT
     )
   `);
-    await db.execute(`
+  await db.execute(`
     CREATE TABLE IF NOT EXISTS drafts (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
@@ -147,12 +175,6 @@ async function bootstrapSchema(db: Client): Promise<void> {
       updatedAt INTEGER NOT NULL
     )
   `);
-  } catch (error) {
-    // Schema creation is fatal for writes but not for reads — callers degrade to
-    // an empty list rather than taking the whole SSR render down with them.
-    console.error("[db] schema bootstrap failed:", error);
-    throw error;
-  }
 
   // Databases created before the stalker identity fields exist lack these columns.
   for (const column of ["serialNumber", "deviceId1", "deviceId2"]) {

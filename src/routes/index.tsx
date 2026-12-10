@@ -190,7 +190,8 @@ function Dashboard() {
   const [singleUrl, setSingleUrl] = useState("");
   const [bulkUrls, setBulkUrls] = useState("");
   const [playlistName, setPlaylistName] = useState("");
-  const [workingOnly, setWorkingOnly] = useState(true);
+  const [workingOnly, setWorkingOnly] = useState(false);
+  const [managerResetKey, setManagerResetKey] = useState(0);
   const [saved, setSaved] = useState<SavedPlaylist[]>([]);
   const [playing, setPlaying] = useState<Channel | null>(null);
   const [playingProxy, setPlayingProxy] = useState<StalkerProxyAuth | null>(null);
@@ -343,11 +344,22 @@ function Dashboard() {
   const ingest = useCallback((text: string, label: string) => {
     const parsed = parseM3U(text);
     const errors = parsed.issues.filter((i) => i.severity === "error").length;
-    const { live, movies: parsedMovies, series: parsedSeries } = classifyChannels(parsed.channels);
+    const { movies: parsedMovies, series: parsedSeries } = classifyChannels(parsed.channels);
+    const stamp = Date.now();
+    const tagged: Channel[] = parsed.channels.map((c, i) => ({
+      ...c,
+      id: `${label}-${stamp}-${i}`,
+      kind: /\/series\//i.test(c.url)
+        ? "series"
+        : /\/movie\//i.test(c.url)
+          ? "movie"
+          : (c.kind ?? "live"),
+    }));
     setChannels((prev) => {
-      const seen = new Set(prev.map((c) => c.url));
-      const fresh = live.filter((c) => !seen.has(c.url));
-      return [...prev, ...fresh.map((c, i) => ({ ...c, id: `${label}-${prev.length + i}` }))];
+      if (prev.length === 0) return tagged;
+      const existing = new Set(prev.map((c) => `${c.name}|${c.url}`));
+      const fresh = tagged.filter((c) => !existing.has(`${c.name}|${c.url}`));
+      return [...prev, ...fresh];
     });
     setMovies((prev) => {
       const seen = new Set(prev.map((m) => m.url));
@@ -363,7 +375,7 @@ function Dashboard() {
     ]);
     setSources((prev) => [
       ...prev,
-      { id: `${label}-${Date.now()}`, label, channels: parsed.channels.length, errors },
+      { id: `${label}-${stamp}`, label, channels: parsed.channels.length, errors },
     ]);
     return parsed;
   }, []);
@@ -445,19 +457,28 @@ function Dashboard() {
     setBusy(true);
     try {
       const res = await xtreamLogin({ data: { server, username, password } });
-      const parsed = parseM3U(res.text);
-      const parsedChannels = parsed.channels.map((c, i) => ({ ...c, id: `xtream-${i}` }));
+      const parsedChannels: Channel[] =
+        Array.isArray(res.channels) && res.channels.length > 0
+          ? res.channels.map((c, i) => ({
+              id: c.id || `xtream-${i}`,
+              name: c.name,
+              url: c.url,
+              kind: "live" as const,
+              ...(c.group ? { group: c.group } : {}),
+              ...(c.logo ? { logo: c.logo } : {}),
+              ...(c.tvgId ? { tvgId: c.tvgId } : {}),
+            }))
+          : parseM3U(res.text).channels.map((c, i) => ({ ...c, id: `xtream-${i}` }));
       setChannels((prev) => {
-        const seen = new Set(replace ? [] : prev.map((c) => c.url));
-        const merged = replace ? [] : prev;
-        return [...merged, ...parsedChannels.filter((c) => !seen.has(c.url))];
+        if (replace || prev.length === 0) return parsedChannels;
+        const seen = new Set(prev.map((c) => `${c.name}|${c.url}`));
+        return [...prev, ...parsedChannels.filter((c) => !seen.has(`${c.name}|${c.url}`))];
       });
-      const errors = parsed.issues.filter((i) => i.severity === "error").length;
       const source = {
         id: `xtream-${Date.now()}`,
         label: `Xtream · ${new URL(res.finalUrl).hostname}`,
-        channels: res.count,
-        errors,
+        channels: parsedChannels.length,
+        errors: 0,
       };
       setSources((prev) => (replace ? [source] : [...prev, source]));
       setProviderCreds({ type: "xtream", server: res.finalUrl, username, password });
@@ -525,9 +546,10 @@ function Dashboard() {
       const stalkerChannels: Channel[] =
         Array.isArray(res.channels) && res.channels.length > 0
           ? res.channels.map((ch, i) => ({
-              id: `stalker-${ch.id || i}`,
+              id: `stalker-${ch.id || i}-${i}`,
               name: ch.name,
               url: ch.url,
+              kind: "live" as const,
               ...(ch.group ? { group: ch.group } : {}),
               ...(ch.logo ? { logo: ch.logo } : {}),
               ...(ch.tvgId ? { tvgId: ch.tvgId } : {}),
@@ -538,14 +560,14 @@ function Dashboard() {
           : parseM3U(res.text).channels.map((c, i) => ({ ...c, id: `stalker-${i}` }));
 
       setChannels((prev) => {
-        const seen = new Set(replace ? [] : prev.map((c) => `${c.id}|${c.url}`));
-        const merged = replace ? [] : prev;
-        return [...merged, ...stalkerChannels.filter((c) => !seen.has(`${c.id}|${c.url}`))];
+        if (replace || prev.length === 0) return stalkerChannels;
+        const seen = new Set(prev.map((c) => `${c.id}|${c.url}`));
+        return [...prev, ...stalkerChannels.filter((c) => !seen.has(`${c.id}|${c.url}`))];
       });
       const source = {
         id: `stalker-${Date.now()}`,
         label: `Stalker · ${new URL(res.finalUrl).hostname}`,
-        channels: res.count,
+        channels: stalkerChannels.length,
         errors: 0,
       };
       setSources((prev) => (replace ? [source] : [...prev, source]));
@@ -969,7 +991,6 @@ function Dashboard() {
   function loadSavedPlaylist(p: SavedPlaylist) {
     const movieEntries = p.channels.filter((c) => c.kind === "movie");
     const seriesEntries = p.channels.filter((c) => c.kind === "series");
-    const liveEntries = p.channels.filter((c) => !c.kind || c.kind === "live");
 
     if (movieEntries.length > 0) {
       setMovies(
@@ -1027,7 +1048,7 @@ function Dashboard() {
       setSeries([]);
     }
 
-    setChannels(liveEntries);
+    setChannels(p.channels);
     setIssues([]);
 
     const creds =
@@ -1316,6 +1337,7 @@ function Dashboard() {
     setMovies([]);
     setSeries([]);
     setProviderCreds(null);
+    setManagerResetKey((k) => k + 1);
   }
 
   function clearFilledValues() {
@@ -1900,8 +1922,9 @@ function Dashboard() {
                   </div>
                 )}
 
-                {sourceTab === "manage" && (
+                <div className={sourceTab === "manage" ? "" : "hidden"}>
                   <PlaylistManager
+                    key={managerResetKey}
                     channels={channels}
                     onChangeChannels={setChannels}
                     checks={checks}
@@ -1913,7 +1936,7 @@ function Dashboard() {
                     onGoToImport={() => setSourceTab("m3u")}
                     onNotify={notify}
                   />
-                )}
+                </div>
 
                 {sources.length > 0 && sourceTab !== "manage" && (
                   <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border">
@@ -2500,11 +2523,15 @@ function Dashboard() {
                           const parsed = parseM3U(d.content);
                           const parsedChannels = parsed.channels.map((c, i) => ({
                             ...c,
-                            id: `draft-${i}`,
+                            id: `draft-${d.id}-${i}`,
                           }));
                           setChannels((prev) => {
-                            const seen = new Set(prev.map((c) => c.url));
-                            return [...prev, ...parsedChannels.filter((c) => !seen.has(c.url))];
+                            if (prev.length === 0) return parsedChannels;
+                            const seen = new Set(prev.map((c) => `${c.name}|${c.url}`));
+                            return [
+                              ...prev,
+                              ...parsedChannels.filter((c) => !seen.has(`${c.name}|${c.url}`)),
+                            ];
                           });
                           setSources((prev) => [
                             ...prev,

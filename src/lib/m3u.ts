@@ -37,16 +37,38 @@ export type ParseResult = {
   hasHeader: boolean;
 };
 
-const URL_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/\S+$/;
+const URL_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/.+$/;
 
 function attr(raw: string, key: string): string | undefined {
-  const m = raw.match(new RegExp(`${key}="([^"]*)"`, "i"));
-  return m?.[1] || undefined;
+  const m = raw.match(new RegExp(`${key}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, "i"));
+  const val = m?.[1] ?? m?.[2];
+  return val || undefined;
+}
+
+/** Find the first comma outside quoted attribute values in an #EXTINF line. */
+function findExtinfComma(afterColon: string): number {
+  let inQuote: '"' | "'" | null = null;
+  for (let i = 0; i < afterColon.length; i++) {
+    const ch = afterColon[i];
+    if (inQuote) {
+      if (ch === inQuote) inQuote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = ch;
+    } else if (ch === ",") {
+      return i;
+    }
+  }
+  return afterColon.lastIndexOf(",");
 }
 
 /** Strict-ish M3U/M3U8 parser: reports structural problems instead of silently skipping them. */
 export function parseM3U(text: string): ParseResult {
-  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  const lines = text
+    .replace(/^\uFEFF/, "")
+    .replace(/\r\n?/g, "\n")
+    .split("\n");
   const channels: Channel[] = [];
   const issues: ParseIssue[] = [];
   let hasHeader = false;
@@ -83,7 +105,7 @@ export function parseM3U(text: string): ParseResult {
         });
       }
       const afterColon = line.slice(line.indexOf(":") + 1);
-      const commaIdx = afterColon.lastIndexOf(",");
+      const commaIdx = findExtinfComma(afterColon);
       if (commaIdx === -1) {
         issues.push({
           line: lineNo,
@@ -120,7 +142,15 @@ export function parseM3U(text: string): ParseResult {
       return;
     }
 
-    if (line.startsWith("#")) return; // other directives (#EXTGRP, #EXTVLCOPT, comments)
+    if (line.toUpperCase().startsWith("#EXTGRP:")) {
+      const grp = line.slice(8).trim();
+      if (pending && grp && !pending.group) {
+        pending = { ...pending, group: grp };
+      }
+      return;
+    }
+
+    if (line.startsWith("#")) return; // other directives (#EXTVLCOPT, comments)
 
     if (!URL_RE.test(line)) {
       issues.push({
