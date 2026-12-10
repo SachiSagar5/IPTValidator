@@ -17,8 +17,8 @@ export type VideoFormatOption = {
   width?: number;
   /** Frames per second when known. */
   fps?: number;
-  /** Output file extension (whitelisted: mp4, webm, mkv, mp3, m4a, opus). */
-  ext: "mp4" | "webm" | "mkv" | "mp3" | "m4a" | "opus";
+  /** Output file extension (whitelisted: mp4, webm, mkv, mp3, m4a, opus, ts). */
+  ext: "mp4" | "webm" | "mkv" | "mp3" | "m4a" | "opus" | "ts";
   /** Approximate or exact file size in bytes when reported by the source. */
   sizeBytes?: number;
   /** Audio/total bitrate in kbps when known. */

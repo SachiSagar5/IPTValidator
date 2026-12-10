@@ -1,10 +1,9 @@
-import fs from "node:fs";
-import { Readable } from "node:stream";
 import { createFileRoute } from "@tanstack/react-router";
 
 import {
   assertPublicVideoUrl,
   cancelDownloadJob,
+  createEdgeHlsStream,
   getDownloadJob,
   getDownloadToken,
   isRejectedMediaContentType,
@@ -233,7 +232,64 @@ async function handleGetOrHead(request: Request, isHead: boolean): Promise<Respo
     }
   }
 
-  // 2b. Prepared disk file stream with full HEAD + HTTP Range support (reusable for 15 min)
+  // 2b. Edge-compatible pure-JS HLS streaming assembly (works on Cloudflare Workers & Node)
+  if (entry.type === "hls-proxy") {
+    try {
+      if (isHead) {
+        const validated = await assertPublicVideoUrl(entry.url);
+        const probe = await safePublicFetch(validated, {
+          method: "HEAD",
+          headers: entry.headers,
+          signal: request.signal,
+        });
+        await probe.body?.cancel().catch(() => {});
+        if (!probe.ok && probe.status !== 405) {
+          return Response.json(
+            { error: `Upstream HLS source returned HTTP ${probe.status}.` },
+            { status: 502, headers: { "cache-control": "no-store" } },
+          );
+        }
+        return new Response(null, {
+          status: 200,
+          headers: new Headers({
+            "content-type": entry.contentType,
+            "content-disposition": buildContentDisposition(filename),
+            "cache-control": "no-store",
+            "x-content-type-options": "nosniff",
+          }),
+        });
+      }
+
+      const { stream, isFmp4 } = await createEdgeHlsStream(
+        entry.url,
+        entry.headers,
+        assertPublicVideoUrl,
+        request.signal,
+      );
+      const actualExt: "mp4" | "ts" = isFmp4 ? "mp4" : "ts";
+      const finalName = customNameParam
+        ? safeDownloadFilename(customNameParam, actualExt)
+        : safeDownloadFilename(filename.replace(/\.[a-z0-9]{2,4}$/i, ""), actualExt);
+
+      return new Response(stream, {
+        status: 200,
+        headers: new Headers({
+          "content-type": isFmp4 ? "video/mp4" : "video/mp2t",
+          "content-disposition": buildContentDisposition(finalName),
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+        }),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Could not stream HLS video from source.";
+      return Response.json(
+        { error: msg },
+        { status: 502, headers: { "cache-control": "no-store" } },
+      );
+    }
+  }
+
+  // 2c. Prepared disk file stream with full HEAD + HTTP Range support (Node server, reusable 15 min)
   const rangeResult = parseSingleByteRange(request.headers.get("range"), entry.sizeBytes);
   if (rangeResult === "invalid") {
     return new Response(null, {
@@ -267,7 +323,11 @@ async function handleGetOrHead(request: Request, isHead: boolean): Promise<Respo
     return new Response(null, { status, headers });
   }
 
-  const nodeStream = fs.createReadStream(entry.filePath, { start, end });
+  const [{ createReadStream }, { Readable }] = await Promise.all([
+    import("node:fs"),
+    import("node:stream"),
+  ]);
+  const nodeStream = createReadStream(entry.filePath, { start, end });
   const webStream = Readable.toWeb(nodeStream) as ReadableStream<Uint8Array>;
 
   return new Response(webStream, { status, headers });

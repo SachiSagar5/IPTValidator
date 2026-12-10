@@ -1,12 +1,31 @@
 import { spawn } from "node:child_process";
-import crypto from "node:crypto";
 import dns from "node:dns/promises";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
-import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
+import {
+  ALLOWED_EXTS,
+  type AllowedExt,
+  DEFAULT_BROWSER_UA,
+  EDGE_TOKEN_TTL_MS,
+  MIN_VALID_MEDIA_BYTES,
+  assertPublicUrlSyntax,
+  contentTypeForExt,
+  createEdgeHlsStream,
+  fetchYouTubeOembedFallback,
+  inspectVideoEdge,
+  isPrivateIpLiteral,
+  isRejectedMediaContentType,
+  normalizeAllowedExt,
+  safeDownloadFilename,
+  safeEdgeFetch,
+  sanitizeHttpThumbnail,
+  sanitizeUpstreamHeaders,
+  signEdgeToken,
+  verifyEdgeToken,
+} from "./downloader.edge";
 import type {
   DownloadFormatKind,
   DownloadJobStage,
@@ -17,9 +36,42 @@ import type {
   VideoInspectResult,
 } from "./downloader.types";
 
+export {
+  type AllowedExt,
+  contentTypeForExt,
+  createEdgeHlsStream,
+  isRejectedMediaContentType,
+  normalizeAllowedExt,
+  safeDownloadFilename,
+  sanitizeHttpThumbnail,
+};
+
+function safeTmpDir(): string {
+  try {
+    return os.tmpdir() || "/tmp";
+  } catch {
+    return "/tmp";
+  }
+}
+
+function randomHex(byteCount: number): string {
+  const bytes = new Uint8Array(byteCount);
+  crypto.getRandomValues(bytes);
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i]!.toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+function isUnenvError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /unenv|not implemented/i.test(msg);
+}
+
 const YTDLP_ZIPAPP_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp";
-const YTDLP_CACHE_PATH = path.join(os.tmpdir(), "streamcheck-yt-dlp");
-const STORE_DIR = path.join(os.tmpdir(), "sc-dl-store");
+const YTDLP_CACHE_PATH = path.join(safeTmpDir(), "streamcheck-yt-dlp");
+const STORE_DIR = path.join(safeTmpDir(), "sc-dl-store");
 
 const INSPECT_TIMEOUT_MS = 45_000;
 const DOWNLOAD_TIMEOUT_MS = 12 * 60_000;
@@ -27,28 +79,12 @@ const DIRECT_PROBE_TIMEOUT_MS = 7_000;
 const FFPROBE_TIMEOUT_MS = 15_000;
 const MAX_INSPECT_STDOUT_BYTES = 16 * 1024 * 1024;
 const MAX_COOKIES_BYTES = 512 * 1024;
-const TOKEN_TTL_MS = 15 * 60_000;
+const TOKEN_TTL_MS = EDGE_TOKEN_TTL_MS;
 const JOB_TTL_MS = 20 * 60_000;
-const MIN_VALID_MEDIA_BYTES = 1024;
-
-const ALLOWED_EXTS = new Set(["mp4", "webm", "mkv", "mp3", "m4a", "opus"] as const);
-export type AllowedExt = "mp4" | "webm" | "mkv" | "mp3" | "m4a" | "opus";
 
 const SAFE_FORMAT_ID_RE = /^(best|bestaudio|direct|[a-zA-Z0-9._+-]{1,64})$/;
 const SAFE_TOKEN_RE = /^[a-f0-9]{48}$/;
 const SAFE_JOB_ID_RE = /^[a-f0-9]{32}$/;
-
-const ALLOWED_UPSTREAM_HEADERS = new Set([
-  "user-agent",
-  "referer",
-  "accept",
-  "accept-language",
-  "origin",
-  "cookie",
-]);
-
-const DEFAULT_BROWSER_UA =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
 const IGNORED_OUTPUT_EXTS = new Set([
   ".part",
@@ -91,6 +127,17 @@ export type StoredDownloadToken =
       sizeBytes?: number;
       contentType: string;
       expiresAt: number;
+    }
+  | {
+      type: "hls-proxy";
+      token: string;
+      url: string;
+      headers: Record<string, string>;
+      filename: string;
+      ext: "ts" | "mp4";
+      sizeBytes?: number;
+      contentType: string;
+      expiresAt: number;
     };
 
 type StoredJobRecord = DownloadJobStatus & {
@@ -103,93 +150,25 @@ let resolvedBinPromise: Promise<{ bin: string; prefixArgs: string[] }> | null = 
 let ffmpegAvailable: boolean | null = null;
 let ffprobeAvailable: boolean | null = null;
 let jsRuntimeArg: string[] | null = null;
+let nodeSubprocessAvailable: boolean | null = null;
+let diskFsAvailable: boolean | null = null;
 let lastSweepAt = 0;
 
 // ── Security: SSRF & Input Validation ────────────────────────────────────────
 
-function isPrivateIpv4(ip: string): boolean {
-  const parts = ip.split(".").map((n) => Number(n));
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
-    return true;
-  }
-  const a = parts[0] ?? 0;
-  const b = parts[1] ?? 0;
-  if (a === 0 || a === 10 || a === 127) return true;
-  if (a === 169 && b === 254) return true; // link-local / cloud metadata
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
-  if (a >= 224) return true; // multicast / reserved
-  return false;
-}
-
-function isPrivateIp(rawIp: string): boolean {
-  const ip = rawIp
-    .trim()
-    .toLowerCase()
-    .replace(/^\[|\]$/g, "");
-  if (net.isIPv4(ip)) return isPrivateIpv4(ip);
-  if (net.isIPv6(ip)) {
-    if (ip === "::" || ip === "::1") return true;
-    if (ip.startsWith("::ffff:")) {
-      const mapped = ip.slice(7);
-      if (net.isIPv4(mapped)) return isPrivateIpv4(mapped);
-    }
-    if (
-      ip.startsWith("fc") ||
-      ip.startsWith("fd") ||
-      ip.startsWith("fe8") ||
-      ip.startsWith("fe9") ||
-      ip.startsWith("fea") ||
-      ip.startsWith("feb") ||
-      ip.startsWith("ff")
-    ) {
-      return true;
-    }
-    return false;
-  }
-  return true;
-}
+const IPV4_LITERAL_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
 
 /**
  * Validates that a URL is a public HTTP(S) destination and does not resolve
  * to loopback, private networks, or cloud metadata endpoints.
+ * Automatically degrades cleanly on edge runtimes where `dns.lookup` is stubbed.
  */
 export async function assertPublicVideoUrl(raw: string): Promise<URL> {
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 4096) {
-    throw new Error("Enter a valid video URL.");
-  }
+  const parsed = assertPublicUrlSyntax(raw);
+  const unbracketed = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
 
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    throw new Error("That does not look like a valid URL. Include https:// at the start.");
-  }
-
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error("Only http:// and https:// video links are supported.");
-  }
-
-  const host = parsed.hostname.toLowerCase();
-  if (
-    !host ||
-    host === "localhost" ||
-    host === "0.0.0.0" ||
-    host === "[::1]" ||
-    host === "metadata.google.internal" ||
-    host === "metadata.goog" ||
-    host.endsWith(".local") ||
-    host.endsWith(".internal") ||
-    host.endsWith(".localhost")
-  ) {
-    throw new Error("Local and private network addresses are not allowed.");
-  }
-
-  const unbracketed = host.replace(/^\[|\]$/g, "");
-  if (net.isIP(unbracketed)) {
-    if (isPrivateIp(unbracketed)) {
+  if (IPV4_LITERAL_RE.test(unbracketed) || unbracketed.includes(":")) {
+    if (isPrivateIpLiteral(unbracketed)) {
       throw new Error("Local and private network addresses are not allowed.");
     }
     return parsed;
@@ -198,58 +177,28 @@ export async function assertPublicVideoUrl(raw: string): Promise<URL> {
   let records: { address: string; family: number }[];
   try {
     records = await dns.lookup(unbracketed, { all: true });
-  } catch {
-    throw new Error(`Could not resolve host "${host}". Check the URL and try again.`);
+  } catch (err) {
+    // On Cloudflare Workers / unenv, dns.lookup is not implemented; syntax &
+    // IP-literal SSRF checks already passed above.
+    if (isUnenvError(err)) {
+      return parsed;
+    }
+    throw new Error(`Could not resolve host "${parsed.hostname}". Check the URL and try again.`);
   }
 
-  if (records.length === 0 || records.some((r) => isPrivateIp(r.address))) {
+  if (records.length === 0 || records.some((r) => isPrivateIpLiteral(r.address))) {
     throw new Error("Local and private network addresses are not allowed.");
   }
 
   return parsed;
 }
 
-export async function safePublicFetch(
+export function safePublicFetch(
   initialUrl: URL,
   init: Omit<RequestInit, "redirect">,
   maxRedirects = 6,
 ): Promise<Response> {
-  let current = initialUrl;
-  for (let hop = 0; hop <= maxRedirects; hop++) {
-    const res = await fetch(current.toString(), { ...init, redirect: "manual" });
-    if (res.status >= 300 && res.status < 400) {
-      const loc = res.headers.get("location");
-      if (!loc) return res;
-      if (hop === maxRedirects) {
-        throw new Error("Too many redirects while fetching media.");
-      }
-      await res.body?.cancel().catch(() => {});
-      const nextRaw = new URL(loc, current).toString();
-      current = await assertPublicVideoUrl(nextRaw);
-      continue;
-    }
-    return res;
-  }
-  throw new Error("Too many redirects while fetching media.");
-}
-
-export function sanitizeHttpThumbnail(raw: unknown): string | undefined {
-  if (typeof raw !== "string") return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  try {
-    const u = new URL(trimmed);
-    if (u.protocol === "http:" || u.protocol === "https:") return u.toString();
-  } catch {
-    return undefined;
-  }
-  return undefined;
-}
-
-export function normalizeAllowedExt(raw: string | undefined, fallback: AllowedExt): AllowedExt {
-  const clean = (raw ?? "").trim().toLowerCase().replace(/^\./, "");
-  if (ALLOWED_EXTS.has(clean as AllowedExt)) return clean as AllowedExt;
-  return fallback;
+  return safeEdgeFetch(initialUrl, init, assertPublicVideoUrl, maxRedirects);
 }
 
 export function assertSafeFormatId(raw: string | undefined): string {
@@ -260,70 +209,54 @@ export function assertSafeFormatId(raw: string | undefined): string {
   return clean;
 }
 
-export function safeDownloadFilename(title: string | undefined, ext: AllowedExt): string {
-  const cleaned = (title ?? "video")
-    .replace(/[\r\n\t\0]/g, " ")
-    .replace(/[<>:"/\\|?*]+/g, "")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 110);
-  const base = cleaned || "video";
-  return `${base}.${ext}`;
-}
+// ── Runtime Capability Detection (Edge / unenv vs Node Server) ───────────────
 
-export function contentTypeForExt(ext: AllowedExt): string {
-  switch (ext) {
-    case "mp4":
-      return "video/mp4";
-    case "webm":
-      return "video/webm";
-    case "mkv":
-      return "video/x-matroska";
-    case "mp3":
-      return "audio/mpeg";
-    case "m4a":
-      return "audio/mp4";
-    case "opus":
-      return "audio/ogg";
+async function canUseDiskFs(): Promise<boolean> {
+  if (diskFsAvailable !== null) return diskFsAvailable;
+  const nav = (globalThis as { navigator?: { userAgent?: string } }).navigator;
+  if (nav?.userAgent && /cloudflare-workers/i.test(nav.userAgent)) {
+    diskFsAvailable = false;
+    return false;
+  }
+  try {
+    await fsp.mkdir(STORE_DIR, { recursive: true, mode: 0o700 });
+    diskFsAvailable = true;
+    return true;
+  } catch {
+    diskFsAvailable = false;
+    return false;
   }
 }
 
-export function isRejectedMediaContentType(rawContentType: string | null | undefined): boolean {
-  const ct = (rawContentType ?? "").toLowerCase().split(";")[0]?.trim() ?? "";
-  if (!ct) return false;
-  return (
-    ct.startsWith("text/") ||
-    ct.includes("html") ||
-    ct.includes("json") ||
-    ct.includes("xml") ||
-    ct.includes("mpegurl") ||
-    ct.includes("dash+xml") ||
-    ct.includes("javascript")
-  );
+async function canUseNodeSubprocess(): Promise<boolean> {
+  if (nodeSubprocessAvailable !== null) return nodeSubprocessAvailable;
+  const nav = (globalThis as { navigator?: { userAgent?: string } }).navigator;
+  if (nav?.userAgent && /cloudflare-workers/i.test(nav.userAgent)) {
+    nodeSubprocessAvailable = false;
+    return false;
+  }
+  try {
+    const supported = await new Promise<boolean>((resolve) => {
+      try {
+        const child = spawn("python3", ["--version"], { stdio: "ignore", shell: false });
+        child.on("error", (err) => {
+          // ENOENT means child_process.spawn itself works, only python3 is absent.
+          resolve(!isUnenvError(err));
+        });
+        child.on("close", () => resolve(true));
+      } catch (err) {
+        resolve(!isUnenvError(err) && false);
+      }
+    });
+    nodeSubprocessAvailable = supported;
+    return supported;
+  } catch {
+    nodeSubprocessAvailable = false;
+    return false;
+  }
 }
 
-function sanitizeUpstreamHeaders(raw: Record<string, string> | undefined): Record<string, string> {
-  const clean: Record<string, string> = {};
-  if (raw && typeof raw === "object") {
-    let totalBytes = 0;
-    for (const [k, v] of Object.entries(raw)) {
-      const key = k.trim().toLowerCase();
-      if (!ALLOWED_UPSTREAM_HEADERS.has(key)) continue;
-      if (typeof v !== "string") continue;
-      const val = v.replace(/[\r\n\0]+/g, " ").trim();
-      if (!val || val.length > 8192) continue;
-      totalBytes += key.length + val.length;
-      if (totalBytes > 24_576) break;
-      clean[key] = val;
-    }
-  }
-  if (!clean["user-agent"]) {
-    clean["user-agent"] = DEFAULT_BROWSER_UA;
-  }
-  return clean;
-}
-
-// ── Disk-Backed Token & Job Store (Survives Module Reloads & Retries) ────────
+// ── Disk-Backed Token & Job Store (Node) + Stateless Signed Edge Tokens ──────
 
 async function ensureStoreDir(): Promise<string> {
   await fsp.mkdir(STORE_DIR, { recursive: true, mode: 0o700 });
@@ -340,12 +273,14 @@ function resolveStoreFile(name: string): string {
 
 async function atomicWriteJson(filePath: string, data: unknown): Promise<void> {
   await ensureStoreDir();
-  const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  const pid = typeof process !== "undefined" && typeof process.pid === "number" ? process.pid : 0;
+  const tmpPath = `${filePath}.${pid}.${randomHex(4)}.tmp`;
   await fsp.writeFile(tmpPath, JSON.stringify(data), { encoding: "utf8", mode: 0o600 });
   await fsp.rename(tmpPath, filePath);
 }
 
 function maybeSweepExpiredStore(): void {
+  if (diskFsAvailable === false) return;
   const now = Date.now();
   if (now - lastSweepAt < 120_000) return;
   lastSweepAt = now;
@@ -372,7 +307,7 @@ function maybeSweepExpiredStore(): void {
         }
       }
     } catch {
-      // store dir may not exist yet
+      // store dir may not exist yet or fs unavailable
     }
   })();
 }
@@ -384,8 +319,18 @@ async function saveTokenRecord(record: StoredDownloadToken): Promise<void> {
 }
 
 export async function getDownloadToken(token: string): Promise<StoredDownloadToken | null> {
+  // 1. Stateless HMAC-signed edge tokens (work on Cloudflare Workers & Node with zero disk!)
+  if (token.startsWith("e1.")) {
+    const verified = await verifyEdgeToken(token);
+    if (!verified) return null;
+    return { ...verified, token };
+  }
+
+  // 2. Disk-backed file tokens (Node server prepared files)
   if (!SAFE_TOKEN_RE.test(token)) return null;
+  if (!(await canUseDiskFs())) return null;
   maybeSweepExpiredStore();
+
   let filePath: string;
   try {
     filePath = resolveStoreFile(`token-${token}.json`);
@@ -427,6 +372,7 @@ async function saveJobRecord(record: StoredJobRecord): Promise<void> {
 
 export async function getDownloadJob(jobId: string): Promise<DownloadJobStatus | null> {
   if (!SAFE_JOB_ID_RE.test(jobId)) return null;
+  if (!(await canUseDiskFs())) return null;
   maybeSweepExpiredStore();
   let filePath: string;
   try {
@@ -456,6 +402,7 @@ export async function cancelDownloadJob(jobId: string): Promise<boolean> {
     controller.abort();
     activeJobControllers.delete(jobId);
   }
+  if (!(await canUseDiskFs())) return Boolean(controller);
   const existing = await getDownloadJob(jobId);
   if (!existing) return Boolean(controller);
   if (existing.status === "running") {
@@ -473,9 +420,13 @@ export async function cancelDownloadJob(jobId: string): Promise<boolean> {
 
 function hasExecutable(bin: string, testArgs: string[] = ["--version"]): Promise<boolean> {
   return new Promise((resolve) => {
-    const child = spawn(bin, testArgs, { stdio: "ignore", shell: false });
-    child.on("error", () => resolve(false));
-    child.on("close", (code) => resolve(code === 0));
+    try {
+      const child = spawn(bin, testArgs, { stdio: "ignore", shell: false });
+      child.on("error", () => resolve(false));
+      child.on("close", (code) => resolve(code === 0));
+    } catch {
+      resolve(false);
+    }
   });
 }
 
@@ -632,7 +583,7 @@ async function withTempCookies<T>(
     throw new Error("Cookies file is too large (max 512 KB).");
   }
   const normalized = normalizeToNetscapeCookies(raw, targetHost);
-  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "sc-ck-"));
+  const dir = await fsp.mkdtemp(path.join(safeTmpDir(), "sc-ck-"));
   const filePath = path.join(dir, "cookies.txt");
   try {
     await fsp.writeFile(filePath, normalized, { encoding: "utf8", mode: 0o600 });
@@ -1154,11 +1105,9 @@ async function registerDirectProxyToken(params: {
 }): Promise<string | undefined> {
   try {
     const validated = await assertPublicVideoUrl(params.url);
-    const token = crypto.randomBytes(24).toString("hex");
     const filename = safeDownloadFilename(params.title, params.ext);
-    await saveTokenRecord({
+    return await signEdgeToken({
       type: "direct-proxy",
-      token,
       url: validated.toString(),
       headers: sanitizeUpstreamHeaders(params.headers),
       filename,
@@ -1167,7 +1116,6 @@ async function registerDirectProxyToken(params: {
       contentType: contentTypeForExt(params.ext),
       expiresAt: Date.now() + TOKEN_TTL_MS,
     });
-    return token;
   } catch {
     return undefined;
   }
@@ -1443,158 +1391,26 @@ async function buildFormatOptions(
   return [...videoOptions, ...audioOptions];
 }
 
-async function probeDirectMediaFallback(url: URL): Promise<VideoInspectResult | null> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 12_000);
-  try {
-    const res = await safePublicFetch(url, {
-      method: "HEAD",
-      signal: controller.signal,
-      headers: { "user-agent": DEFAULT_BROWSER_UA },
-    });
-    if (!res.ok) return null;
-    const ct = (res.headers.get("content-type") ?? "").toLowerCase();
-
-    const isManifest =
-      ct.includes("mpegurl") || ct.includes("dash+xml") || /\.(m3u8|mpd)(\?|$)/i.test(url.pathname);
-    const isDirectVideo =
-      !isManifest && (ct.startsWith("video/") || /\.(mp4|webm|mkv|mov)(\?|$)/i.test(url.pathname));
-    const isDirectAudio =
-      !isManifest && (ct.startsWith("audio/") || /\.(mp3|m4a|opus|ogg)(\?|$)/i.test(url.pathname));
-
-    if (!isManifest && !isDirectVideo && !isDirectAudio) return null;
-
-    const rawName = decodeURIComponent(url.pathname.split("/").pop() || "video").replace(
-      /\.[a-z0-9]{2,5}$/i,
-      "",
-    );
-    const title = rawName || url.hostname;
-
-    if (isManifest) {
-      // HLS / DASH manifests must ALWAYS be assembled via yt-dlp + ffmpeg, never saved as raw text.
-      return {
-        url: url.toString(),
-        webpageUrl: url.toString(),
-        title,
-        site: url.hostname,
-        formats: [
-          {
-            key: "hls-best",
-            formatId: "best",
-            kind: "video",
-            qualityLabel: "Best available quality",
-            detail: "MP4 · Fast HLS remux",
-            height: 0,
-            ext: "mp4",
-            needsMerge: true,
-            recommended: true,
-          },
-        ],
-      };
-    }
-
-    const contentLength = Number(res.headers.get("content-length") ?? "0");
-    const sizeBytes =
-      Number.isFinite(contentLength) && contentLength >= MIN_VALID_MEDIA_BYTES
-        ? contentLength
-        : undefined;
-    const ext: AllowedExt = isDirectAudio
-      ? ct.includes("mpeg") || /\.mp3$/i.test(url.pathname)
-        ? "mp3"
-        : "m4a"
-      : ct.includes("webm") || /\.webm$/i.test(url.pathname)
-        ? "webm"
-        : "mp4";
-
-    const directToken = await registerDirectProxyToken({
-      url: url.toString(),
-      title,
-      ext,
-      ...(sizeBytes ? { sizeBytes } : {}),
-    });
-
-    return {
-      url: url.toString(),
-      webpageUrl: url.toString(),
-      title,
-      site: url.hostname,
-      formats: [
-        {
-          key: "direct-source",
-          formatId: "direct",
-          kind: isDirectAudio ? "audio" : "video",
-          qualityLabel: isDirectAudio ? `Direct Audio · ${ext.toUpperCase()}` : "Original Quality",
-          detail: `${ext.toUpperCase()} · Instant stream`,
-          height: 0,
-          ext,
-          ...(sizeBytes ? { sizeBytes } : {}),
-          needsMerge: false,
-          recommended: true,
-          ...(directToken ? { directToken } : {}),
-        },
-      ],
-    };
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function fetchYouTubeOembedFallback(
-  url: URL,
-  hadCookies: boolean,
-): Promise<VideoInspectResult | null> {
-  if (!isYouTubeHost(url.hostname)) return null;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 8_000);
-  try {
-    const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(url.toString())}&format=json`;
-    const res = await fetch(oembedUrl, {
-      signal: controller.signal,
-      headers: { "user-agent": "Mozilla/5.0", accept: "application/json" },
-    });
-    if (!res.ok) return null;
-    const data = (await res.json()) as {
-      title?: string;
-      author_name?: string;
-      thumbnail_url?: string;
-    };
-    const title = (data.title ?? "").trim() || "YouTube video";
-    const uploader = (data.author_name ?? "").trim() || undefined;
-    const thumbnail = sanitizeHttpThumbnail(data.thumbnail_url);
-
-    return {
-      url: url.toString(),
-      webpageUrl: url.toString(),
-      title,
-      ...(uploader ? { uploader } : {}),
-      site: "YouTube",
-      ...(thumbnail ? { thumbnail } : {}),
-      formats: [],
-      requiresAuth: true,
-      authNotice: hadCookies
-        ? "YouTube rejected the provided cookies or they have expired. Export fresh YouTube cookies from your browser and retry."
-        : "YouTube requires browser verification for requests coming from cloud server IPs. Load your YouTube cookies.txt (or paste your browser Cookie header) below to unlock all resolutions and downloads.",
-    };
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 export async function inspectVideo(rawUrl: string, cookies?: string): Promise<VideoInspectResult> {
   const validated = await assertPublicVideoUrl(rawUrl);
-  const [{ bin, prefixArgs }, canMerge, jsArgs] = await Promise.all([
-    resolveYtDlp(),
-    detectFfmpeg(),
-    detectJsRuntimeArgs(),
-  ]);
-  const proxyArgs = getServerProxyArgs();
+  const hasNodeRuntime = (await canUseNodeSubprocess()) && (await canUseDiskFs());
+
+  // On Cloudflare Workers / unenv edge deployments, run the 100% Web-standard
+  // pure-JS extractor directly (zero child_process.spawn, zero fs!).
+  if (!hasNodeRuntime) {
+    return inspectVideoEdge(validated, cookies, assertPublicVideoUrl, true);
+  }
+
   const hasCookies = Boolean((cookies ?? "").trim() || (process.env["YTDLP_COOKIES"] ?? "").trim());
 
   try {
+    const [{ bin, prefixArgs }, canMerge, jsArgs] = await Promise.all([
+      resolveYtDlp(),
+      detectFfmpeg(),
+      detectJsRuntimeArgs(),
+    ]);
+    const proxyArgs = getServerProxyArgs();
+
     const { stdout } = await withTempCookies(cookies, validated.hostname, (cookieArgs) => {
       const args = [
         ...prefixArgs,
@@ -1644,13 +1460,20 @@ export async function inspectVideo(rawUrl: string, cookies?: string): Promise<Vi
       const ytPreview = await fetchYouTubeOembedFallback(validated, hasCookies);
       if (ytPreview) return ytPreview;
     }
-    const direct = await probeDirectMediaFallback(validated);
-    if (direct) return direct;
-    throw err instanceof Error ? err : new Error("Could not inspect this video URL.");
+    try {
+      return await inspectVideoEdge(validated, cookies, assertPublicVideoUrl, true);
+    } catch {
+      if (isUnenvError(err)) {
+        throw new Error(
+          "No downloadable video streams were found on this page. Check that the link points directly to a video page or media URL.",
+        );
+      }
+      throw err instanceof Error ? err : new Error("Could not inspect this video URL.");
+    }
   }
 }
 
-// ── Fast Instant Direct Verification + Async Server-Side Prepare Jobs ────────
+// ── Fast Instant Direct & HLS Verification + Async Server-Side Prepare Jobs ──
 
 function parseContentRangeTotal(header: string | null): number | undefined {
   if (!header) return undefined;
@@ -1662,17 +1485,13 @@ function parseContentRangeTotal(header: string | null): number | undefined {
 
 /**
  * Verifies a server-issued direct-proxy token against the upstream CDN with a
- * lightweight HEAD / 1-byte Range probe (~150–300ms). Returns ready download
- * metadata if the direct stream is live and valid, or null to trigger the
- * yt-dlp fallback job.
+ * lightweight HEAD / 1-byte Range probe (~150–300ms). Re-signs a fresh stateless
+ * edge token so zero disk writes are required.
  */
 async function tryVerifyDirectToken(
-  directToken: string,
+  entry: Extract<StoredDownloadToken, { type: "direct-proxy" }>,
   customTitle?: string,
 ): Promise<PreparedDownloadMeta | null> {
-  const entry = await getDownloadToken(directToken);
-  if (!entry || entry.type !== "direct-proxy") return null;
-
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), DIRECT_PROBE_TIMEOUT_MS);
 
@@ -1712,19 +1531,81 @@ async function tryVerifyDirectToken(
       ? safeDownloadFilename(customTitle, entry.ext)
       : entry.filename;
 
-    // Refresh TTL and store updated filename/size on disk.
-    await saveTokenRecord({
-      ...entry,
+    const freshToken = await signEdgeToken({
+      type: "direct-proxy",
+      url: entry.url,
+      headers: entry.headers,
       filename: finalFilename,
+      ext: entry.ext,
       ...(detectedSize ? { sizeBytes: detectedSize } : {}),
+      contentType: entry.contentType,
       expiresAt: Date.now() + TOKEN_TTL_MS,
     });
 
     return {
-      token: entry.token,
+      token: freshToken,
       filename: finalFilename,
       ...(detectedSize ? { sizeBytes: detectedSize } : {}),
       contentType: entry.contentType,
+      instant: true,
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Verifies an HLS edge token by probing the manifest, detecting fMP4 vs MPEG-TS,
+ * and re-signing a fresh stateless token for instant streaming assembly.
+ */
+async function tryVerifyHlsToken(
+  entry: Extract<StoredDownloadToken, { type: "hls-proxy" }>,
+  customTitle?: string,
+): Promise<PreparedDownloadMeta | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DIRECT_PROBE_TIMEOUT_MS);
+
+  try {
+    const validated = await assertPublicVideoUrl(entry.url);
+    const res = await safePublicFetch(validated, {
+      method: "GET",
+      headers: entry.headers,
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      return null;
+    }
+    const text = await res.text();
+    if (!text.includes("#EXTM3U")) return null;
+    if (text.includes("#EXT-X-KEY:") && !text.includes("METHOD=NONE")) return null;
+
+    const isFmp4 = text.includes("#EXT-X-MAP:") || /\.m4s(\?|$)/im.test(text);
+    const actualExt: "mp4" | "ts" = isFmp4 ? "mp4" : "ts";
+    const actualContentType = actualExt === "mp4" ? "video/mp4" : "video/mp2t";
+    const baseTitle = customTitle?.trim()
+      ? customTitle.trim()
+      : entry.filename.replace(/\.[a-z0-9]{2,4}$/i, "");
+    const finalFilename = safeDownloadFilename(baseTitle, actualExt);
+
+    const freshToken = await signEdgeToken({
+      type: "hls-proxy",
+      url: entry.url,
+      headers: entry.headers,
+      filename: finalFilename,
+      ext: actualExt,
+      ...(entry.sizeBytes ? { sizeBytes: entry.sizeBytes } : {}),
+      contentType: actualContentType,
+      expiresAt: Date.now() + TOKEN_TTL_MS,
+    });
+
+    return {
+      token: freshToken,
+      filename: finalFilename,
+      ...(entry.sizeBytes ? { sizeBytes: entry.sizeBytes } : {}),
+      contentType: actualContentType,
       instant: true,
     };
   } catch {
@@ -1782,7 +1663,7 @@ async function runPreparePipeline(
   signal: AbortSignal,
 ): Promise<PreparedDownloadMeta> {
   const validated = await assertPublicVideoUrl(params.url);
-  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "sc-dl-"));
+  const tmpDir = await fsp.mkdtemp(path.join(safeTmpDir(), "sc-dl-"));
 
   try {
     if (params.formatId === "direct") {
@@ -1924,7 +1805,7 @@ async function registerPreparedDiskFile(
     throw new Error("Invalid output file path.");
   }
 
-  const token = crypto.randomBytes(24).toString("hex");
+  const token = randomHex(24);
   const contentType = contentTypeForExt(ext);
 
   await saveTokenRecord({
@@ -1950,9 +1831,12 @@ async function registerPreparedDiskFile(
 
 /**
  * Starts a video download:
- * 1. If a server-issued `directToken` is provided and passes a fast live probe,
- *    returns `{ ready: true, download }` immediately for zero-wait streaming.
- * 2. Otherwise starts a background concurrent download/merge job and returns
+ * 1. If a server-issued `directToken` (`direct-proxy` or `hls-proxy`) is provided
+ *    and passes a fast live probe, returns `{ ready: true, download }` immediately
+ *    for zero-wait streaming (works identically on Cloudflare Workers & Node).
+ * 2. On edge/serverless runtimes without subprocess/fs support, re-inspects via
+ *    the pure-JS edge extractor to obtain a fresh direct/HLS stream token.
+ * 3. Otherwise starts a background concurrent download/merge job on Node and returns
  *    `{ ready: false, jobId }` immediately so the client can show live progress.
  */
 export async function startDownload(params: {
@@ -1965,20 +1849,51 @@ export async function startDownload(params: {
   directToken?: string;
 }): Promise<StartDownloadResponse> {
   // Always validate the source URL up front even when directToken is provided.
-  await assertPublicVideoUrl(params.url);
+  const validated = await assertPublicVideoUrl(params.url);
 
   const mode: DownloadFormatKind = params.mode === "audio" ? "audio" : "video";
   const formatId = assertSafeFormatId(params.formatId);
   const targetExt = normalizeAllowedExt(params.ext, mode === "audio" ? "mp3" : "mp4");
 
-  if (params.directToken && SAFE_TOKEN_RE.test(params.directToken)) {
-    const instant = await tryVerifyDirectToken(params.directToken, params.title);
-    if (instant) {
-      return { ready: true, download: instant };
+  if (params.directToken?.trim()) {
+    const entry = await getDownloadToken(params.directToken.trim());
+    if (entry?.type === "direct-proxy") {
+      const instant = await tryVerifyDirectToken(entry, params.title);
+      if (instant) {
+        return { ready: true, download: instant };
+      }
+    } else if (entry?.type === "hls-proxy") {
+      const instantHls = await tryVerifyHlsToken(entry, params.title);
+      if (instantHls) {
+        return { ready: true, download: instantHls };
+      }
     }
   }
 
-  const jobId = crypto.randomBytes(16).toString("hex");
+  const hasNodeRuntime = (await canUseNodeSubprocess()) && (await canUseDiskFs());
+  if (!hasNodeRuntime) {
+    // Edge runtime fallback: re-extract fresh stream token without child_process/fs.
+    const refreshed = await inspectVideoEdge(validated, params.cookies, assertPublicVideoUrl, true);
+    const matching =
+      refreshed.formats.find((f) => f.kind === mode && f.ext === targetExt && f.directToken) ??
+      refreshed.formats.find((f) => f.kind === mode && f.directToken) ??
+      refreshed.formats.find((f) => f.directToken);
+    if (matching?.directToken) {
+      const freshEntry = await getDownloadToken(matching.directToken);
+      if (freshEntry?.type === "direct-proxy") {
+        const verified = await tryVerifyDirectToken(freshEntry, params.title);
+        if (verified) return { ready: true, download: verified };
+      } else if (freshEntry?.type === "hls-proxy") {
+        const verified = await tryVerifyHlsToken(freshEntry, params.title);
+        if (verified) return { ready: true, download: verified };
+      }
+    }
+    throw new Error(
+      "Could not obtain a live stream for this option. Click Fetch resolutions again and choose an available stream.",
+    );
+  }
+
+  const jobId = randomHex(16);
   const controller = new AbortController();
   activeJobControllers.set(jobId, controller);
 
