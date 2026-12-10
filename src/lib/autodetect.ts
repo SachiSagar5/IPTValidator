@@ -155,11 +155,18 @@ export function detectCredential(rawInput: string): DetectResult {
   // 1) Stalker — a MAC address is the strongest, least ambiguous signal.
   if (mac) {
     const portal = urls.find(looksLikeStalkerPortal) ?? urls[0] ?? labeledServer;
+    const server = normalizeStalkerServer(portal);
+    if (!server) {
+      return {
+        ok: false,
+        reason: "Found a MAC address but no portal URL. Include the portal link and try again.",
+      };
+    }
     return {
       ok: true,
       credential: {
         type: "stalker",
-        server: normalizeStalkerServer(portal),
+        server,
         mac,
         ...(serial ? { serial } : {}),
         ...(deviceId1 ? { deviceId1 } : {}),
@@ -232,6 +239,9 @@ const FIELD_LINE_RE =
  * `Label: value` line continues the record it belongs to so multi-line
  * blocks like `Username: …\nPassword: …\nServer: …` stay together.
  */
+const STANDALONE_MAC_LINE_RE = /^\s*(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}\s*$/;
+const STANDALONE_URL_LINE_RE = /^\s*https?:\/\/[^\s"'<>]+\s*$/i;
+
 function splitRecords(input: string): string[] {
   const text = input.replace(/\r\n?/g, "\n");
 
@@ -252,7 +262,21 @@ function splitRecords(input: string): string[] {
   for (const rawLine of text.split("\n")) {
     const line = rawLine.trim();
     if (!line) continue;
-    if (FIELD_LINE_RE.test(line) && current.length > 0) {
+
+    const currentJoined = current.join("\n");
+    const isFieldContinuation = FIELD_LINE_RE.test(line) && current.length > 0;
+    const isMacForPreviousUrl =
+      STANDALONE_MAC_LINE_RE.test(line) &&
+      current.length > 0 &&
+      !MAC_RE.test(currentJoined) &&
+      extractUrls(currentJoined).length > 0;
+    const isUrlForPreviousMac =
+      STANDALONE_URL_LINE_RE.test(line) &&
+      current.length > 0 &&
+      MAC_RE.test(currentJoined) &&
+      extractUrls(currentJoined).length === 0;
+
+    if (isFieldContinuation || isMacForPreviousUrl || isUrlForPreviousMac) {
       current.push(line);
     } else {
       flush();

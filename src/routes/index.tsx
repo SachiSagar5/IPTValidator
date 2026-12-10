@@ -10,6 +10,7 @@ import {
   ChevronRight,
   Clock3,
   Copy,
+  Download,
   FileText,
   FileUp,
   Filter,
@@ -33,6 +34,7 @@ import {
 
 import { ChannelPlayer, type StalkerProxyAuth } from "@/components/ChannelPlayer";
 import { PlaylistManager } from "@/components/PlaylistManager";
+import { VideoDownloader } from "@/components/VideoDownloader";
 import { VodSection } from "@/components/VodSection";
 import { Badge, Button, Input, Panel, Spinner, Textarea } from "@/components/ui/primitives";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -55,6 +57,7 @@ import {
 } from "@/lib/playlist.functions";
 import { deleteDraft, listDrafts, saveDraft, type Draft } from "@/lib/draft.functions";
 import {
+  checkStalkerAccount,
   checkXtreamAccount,
   fetchStalkerSeriesEpisodes,
   fetchStalkerVod,
@@ -67,7 +70,11 @@ import {
   type SeriesSeason,
   type VodItem,
 } from "@/lib/panel.functions";
-import { deriveStalkerDeviceIdsFromMac, normalizeStalkerMacAddress } from "@/lib/stalker";
+import {
+  deriveStalkerDeviceIdsFromMac,
+  normalizeStalkerMacAddress,
+  unpackStalkerChannels,
+} from "@/lib/stalker";
 import {
   copyToClipboard,
   downloadFile,
@@ -172,6 +179,7 @@ function Dashboard() {
   const xtreamLogin = useServerFn(loginXtream);
   const xtreamCheck = useServerFn(checkXtreamAccount);
   const stalkerLogin = useServerFn(loginStalker);
+  const stalkerCheck = useServerFn(checkStalkerAccount);
   const stalkerResolveStream = useServerFn(resolveStalkerStream);
   const xtreamVod = useServerFn(fetchXtreamVod);
   const stalkerVod = useServerFn(fetchStalkerVod);
@@ -201,9 +209,9 @@ function Dashboard() {
   const [savedPlaylistsOpen, setSavedPlaylistsOpen] = useState(true);
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [draftBusy, setDraftBusy] = useState(false);
-  const [sourceTab, setSourceTab] = useState<"m3u" | "xtream" | "stalker" | "auto" | "manage">(
-    "m3u",
-  );
+  const [sourceTab, setSourceTab] = useState<
+    "m3u" | "xtream" | "stalker" | "auto" | "manage" | "downloader"
+  >("m3u");
   const [autoDetectText, setAutoDetectText] = useState("");
   const [detectedList, setDetectedList] = useState<DetectedCredential[]>([]);
   const [credStatus, setCredStatus] = useState<Record<string, CredStatus>>({});
@@ -457,18 +465,19 @@ function Dashboard() {
     setBusy(true);
     try {
       const res = await xtreamLogin({ data: { server, username, password } });
-      const parsedChannels: Channel[] =
-        Array.isArray(res.channels) && res.channels.length > 0
-          ? res.channels.map((c, i) => ({
-              id: c.id || `xtream-${i}`,
-              name: c.name,
-              url: c.url,
-              kind: "live" as const,
-              ...(c.group ? { group: c.group } : {}),
-              ...(c.logo ? { logo: c.logo } : {}),
-              ...(c.tvgId ? { tvgId: c.tvgId } : {}),
-            }))
-          : parseM3U(res.text).channels.map((c, i) => ({ ...c, id: `xtream-${i}` }));
+      const parsedChannels: Channel[] = res.compactChannels.map((row, i) => {
+        const [id, name, url, groupIdx, logo, tvgId] = row;
+        const group = groupIdx >= 0 ? res.groups[groupIdx] : undefined;
+        return {
+          id: id || `xtream-${i}`,
+          name,
+          url,
+          kind: "live" as const,
+          ...(group ? { group } : {}),
+          ...(logo ? { logo } : {}),
+          ...(tvgId ? { tvgId } : {}),
+        };
+      });
       setChannels((prev) => {
         if (replace || prev.length === 0) return parsedChannels;
         const seen = new Set(prev.map((c) => `${c.name}|${c.url}`));
@@ -483,17 +492,19 @@ function Dashboard() {
       setSources((prev) => (replace ? [source] : [...prev, source]));
       setProviderCreds({ type: "xtream", server: res.finalUrl, username, password });
       notify("ok", `Loaded ${res.count} channels from Xtream Codes.`);
-      try {
-        const vod = await xtreamVod({ data: { server, username, password } });
-        setMovies(vod.movies);
-        setSeries(vod.series);
-      } catch {
-        // VOD/series are optional — live channels still work without them.
-      }
-    } catch (e) {
-      notify("error", e instanceof Error ? e.message : "Xtream login failed.");
-    } finally {
       setBusy(false);
+      // Fetch optional VOD & Series in the background so live channels are immediately usable.
+      void xtreamVod({ data: { server, username, password } })
+        .then((vod) => {
+          setMovies(vod.movies);
+          setSeries(vod.series);
+        })
+        .catch(() => {
+          // VOD/series are optional — live channels still work without them.
+        });
+    } catch (e) {
+      setBusy(false);
+      notify("error", e instanceof Error ? e.message : "Xtream login failed.");
     }
   }
 
@@ -543,21 +554,19 @@ function Dashboard() {
           ...cleanIdentity,
         },
       });
-      const stalkerChannels: Channel[] =
-        Array.isArray(res.channels) && res.channels.length > 0
-          ? res.channels.map((ch, i) => ({
-              id: `stalker-${ch.id || i}-${i}`,
-              name: ch.name,
-              url: ch.url,
-              kind: "live" as const,
-              ...(ch.group ? { group: ch.group } : {}),
-              ...(ch.logo ? { logo: ch.logo } : {}),
-              ...(ch.tvgId ? { tvgId: ch.tvgId } : {}),
-              stalkerCmd: ch.cmd,
-              stalkerType: "itv" as const,
-              ...(ch.requiresCreateLink ? { requiresCreateLink: true } : {}),
-            }))
-          : parseM3U(res.text).channels.map((c, i) => ({ ...c, id: `stalker-${i}` }));
+      const unpacked = unpackStalkerChannels(res.groups, res.compactChannels);
+      const stalkerChannels: Channel[] = unpacked.map((ch, i) => ({
+        id: `stalker-${ch.id || i}-${i}`,
+        name: ch.name,
+        url: ch.url,
+        kind: "live" as const,
+        ...(ch.group ? { group: ch.group } : {}),
+        ...(ch.logo ? { logo: ch.logo } : {}),
+        ...(ch.tvgId ? { tvgId: ch.tvgId } : {}),
+        stalkerCmd: ch.cmd,
+        stalkerType: "itv" as const,
+        requiresCreateLink: Boolean(ch.requiresCreateLink),
+      }));
 
       setChannels((prev) => {
         if (replace || prev.length === 0) return stalkerChannels;
@@ -581,30 +590,32 @@ function Dashboard() {
       };
       setProviderCreds(nextCreds);
       notify("ok", `Loaded ${res.count} channels from Stalker Portal.`);
-      try {
-        const vod = await stalkerVod({
-          data: {
-            server: res.finalUrl,
-            mac: normalizedMac,
-            ...(res.token ? { token: res.token } : {}),
-            isFullStalkerPortal: res.isFullStalkerPortal,
-            ...cleanIdentity,
-          },
-        });
-        setMovies(vod.movies);
-        setSeries(vod.series);
-        if (vod.token && vod.token !== res.token) {
-          setProviderCreds((prev) =>
-            prev?.type === "stalker" ? { ...prev, token: vod.token } : prev,
-          );
-        }
-      } catch {
-        // VOD/series are optional — live channels still work without them.
-      }
-    } catch (e) {
-      notify("error", e instanceof Error ? e.message : "Stalker login failed.");
-    } finally {
       setBusy(false);
+      // Load optional VOD & Series in the background so live channels appear immediately.
+      void stalkerVod({
+        data: {
+          server: res.finalUrl,
+          mac: normalizedMac,
+          ...(res.token ? { token: res.token } : {}),
+          isFullStalkerPortal: res.isFullStalkerPortal,
+          ...cleanIdentity,
+        },
+      })
+        .then((vod) => {
+          setMovies(vod.movies);
+          setSeries(vod.series);
+          if (vod.token && vod.token !== res.token) {
+            setProviderCreds((prev) =>
+              prev?.type === "stalker" ? { ...prev, token: vod.token } : prev,
+            );
+          }
+        })
+        .catch(() => {
+          // VOD/series are optional — live channels still work without them.
+        });
+    } catch (e) {
+      setBusy(false);
+      notify("error", e instanceof Error ? e.message : "Stalker login failed.");
     }
   }
 
@@ -1175,7 +1186,7 @@ function Dashboard() {
       const username = (cred.username ?? "").trim();
       const password = cred.password ?? "";
       try {
-        const res = await stalkerLogin({
+        const res = await stalkerCheck({
           data: {
             server: cred.server,
             mac: cred.mac,
@@ -1187,11 +1198,10 @@ function Dashboard() {
           },
         });
         return {
-          state: res.count > 0 ? "valid" : "invalid",
-          message:
-            res.count > 0
-              ? `Portal accepted the MAC · ${res.count} channels`
-              : "Portal answered but returned no channels.",
+          state: res.ok ? "valid" : "invalid",
+          message: res.ok
+            ? `Portal accepted the MAC · ${res.count} channels`
+            : "Portal answered but returned no channels.",
         };
       } catch (e) {
         return {
@@ -1416,11 +1426,19 @@ function Dashboard() {
         <div className="min-w-0 space-y-5">
           <div ref={sourcesRef}>
             <Panel
-              title={sourceTab === "manage" ? "Manage loaded playlist" : "Add sources"}
+              title={
+                sourceTab === "manage"
+                  ? "Manage loaded playlist"
+                  : sourceTab === "downloader"
+                    ? "Video downloader"
+                    : "Add sources"
+              }
               subtitle={
                 sourceTab === "manage"
                   ? "Modify groups, add or edit channel data, rename or merge categories, and generate your final M3U file."
-                  : "Import from M3U links, Xtream Codes, or Stalker Portal."
+                  : sourceTab === "downloader"
+                    ? "Paste any video URL to view available resolutions and audio formats, then download directly."
+                    : "Import from M3U links, Xtream Codes, or Stalker Portal."
               }
             >
               <div className="space-y-4">
@@ -1432,6 +1450,7 @@ function Dashboard() {
                       { key: "stalker", label: "Stalker Portal", Icon: Router },
                       { key: "auto", label: "Auto Detect", Icon: Sparkles },
                       { key: "manage", label: "Manage Playlist", Icon: FolderKanban },
+                      { key: "downloader", label: "Downloader", Icon: Download },
                     ] as const
                   ).map((t) => (
                     <button
@@ -1938,7 +1957,11 @@ function Dashboard() {
                   />
                 </div>
 
-                {sources.length > 0 && sourceTab !== "manage" && (
+                <div className={sourceTab === "downloader" ? "" : "hidden"}>
+                  <VideoDownloader onNotify={notify} />
+                </div>
+
+                {sources.length > 0 && sourceTab !== "manage" && sourceTab !== "downloader" && (
                   <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border">
                     {sources.map((s) => (
                       <li

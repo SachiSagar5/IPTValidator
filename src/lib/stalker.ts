@@ -77,6 +77,99 @@ export type StalkerChannelRow = {
   requiresCreateLink?: boolean;
 };
 
+/**
+ * Compact wire tuple for transferring large Stalker catalogs (40k+ channels)
+ * well below Cloud Run's 32 MB HTTP/1.1 response limit:
+ * [id, name, url, groupIdx (-1 = none), logo, tvgId, cmdOverride ("" when derived from url), flags]
+ * flags bitmask: 1 = useHttpTmpLink, 2 = useLoadBalancing, 4 = requiresCreateLink, 8 = cmdHasFfmpegPrefix
+ */
+export type StalkerCompactRow = [
+  id: string,
+  name: string,
+  url: string,
+  groupIdx: number,
+  logo: string,
+  tvgId: string,
+  cmdOverride: string,
+  flags: number,
+];
+
+export function packStalkerChannels(channels: StalkerChannelRow[]): {
+  groups: string[];
+  compactChannels: StalkerCompactRow[];
+} {
+  const groups: string[] = [];
+  const groupToIdx = new Map<string, number>();
+  const compactChannels: StalkerCompactRow[] = new Array(channels.length);
+
+  for (let i = 0; i < channels.length; i++) {
+    const ch = channels[i]!;
+    let groupIdx = -1;
+    if (ch.group) {
+      const existing = groupToIdx.get(ch.group);
+      if (existing !== undefined) {
+        groupIdx = existing;
+      } else {
+        groupIdx = groups.length;
+        groups.push(ch.group);
+        groupToIdx.set(ch.group, groupIdx);
+      }
+    }
+
+    let flags =
+      (ch.useHttpTmpLink ? 1 : 0) | (ch.useLoadBalancing ? 2 : 0) | (ch.requiresCreateLink ? 4 : 0);
+
+    let cmdOverride = "";
+    if (ch.cmd === ch.url) {
+      cmdOverride = "";
+    } else if (ch.cmd === `ffmpeg ${ch.url}`) {
+      cmdOverride = "";
+      flags |= 8;
+    } else {
+      cmdOverride = ch.cmd;
+    }
+
+    compactChannels[i] = [
+      ch.id,
+      ch.name,
+      ch.url,
+      groupIdx,
+      ch.logo ?? "",
+      ch.tvgId ?? "",
+      cmdOverride,
+      flags,
+    ];
+  }
+
+  return { groups, compactChannels };
+}
+
+export function unpackStalkerChannels(
+  groups: string[],
+  compactChannels: StalkerCompactRow[],
+): StalkerChannelRow[] {
+  const out: StalkerChannelRow[] = new Array(compactChannels.length);
+  for (let i = 0; i < compactChannels.length; i++) {
+    const row = compactChannels[i]!;
+    const [id, name, url, groupIdx, logo, tvgId, cmdOverride, flags] = row;
+    const group = groupIdx >= 0 ? groups[groupIdx] : undefined;
+    const cmd = cmdOverride || ((flags & 8) !== 0 ? `ffmpeg ${url}` : url);
+    out[i] = {
+      id,
+      name,
+      url,
+      cmd,
+      ...(group ? { group } : {}),
+      ...(logo ? { logo } : {}),
+      ...(tvgId ? { tvgId } : {}),
+      useHttpTmpLink: (flags & 1) !== 0,
+      useLoadBalancing: (flags & 2) !== 0,
+      requiresCreateLink: (flags & 4) !== 0,
+    };
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // MAC & Identity Helpers (safe for both client and server)
 // ---------------------------------------------------------------------------
@@ -895,11 +988,39 @@ export async function authenticateStalkerEndpoint(
   }
 
   const portalText = combineStalkerPortalMessages(js?.["msg"], js?.["block_msg"]);
-  if (toFiniteNumber(js?.["status"]) === 1 || portalText) {
+  const statusNum = toFiniteNumber(js?.["status"]);
+  const explicitlyBlocked = isStalkerPortalFlagEnabled(js?.["blocked"]);
+
+  if (portalText || explicitlyBlocked) {
     throw new StalkerPortalError(
       isStalkerDeviceConflictMessage(portalText) ? "device-conflict" : "blocked",
       portalText,
     );
+  }
+
+  if (statusNum === 1) {
+    // Stock Stalker uses status=1 for blocked/disabled accounts, whereas many
+    // Xtream-UI / Ministra reseller panels return status=1 with blocked="0"
+    // and no message for active MACs. Verify against get_genres before rejecting.
+    let tokenWorks = false;
+    try {
+      const verify = await stalkerApiRequest(
+        endpoint,
+        mac,
+        identity,
+        token,
+        { type: "itv", action: "get_genres", JsHttpRequest: "1-xml" },
+        10_000,
+      );
+      if (classifyStalkerProbeResponse(verify.status, verify.body, verify.json) === "data") {
+        tokenWorks = true;
+      }
+    } catch {
+      tokenWorks = false;
+    }
+    if (!tokenWorks) {
+      throw new StalkerPortalError("blocked", portalText);
+    }
   }
 
   return { token, ...(js ? { profile: js } : {}) };
@@ -1416,4 +1537,39 @@ export async function resolveStalkerPlayableUrl(
     token: session.token,
     requiresHeaders: isStalkerStreamCredentialSafe(session.endpoint, url),
   };
+}
+
+/**
+ * Lightweight channel-count check used by Auto Detect validation so checking a
+ * MAC credential finishes in ~1 second without transferring 40k+ channel rows.
+ */
+export async function probeStalkerChannelCount(session: StalkerSessionState): Promise<number> {
+  try {
+    const res = await stalkerSessionRequest(
+      session,
+      {
+        type: "itv",
+        action: "get_ordered_list",
+        category: "*",
+        genre: "*",
+        sortby: "number",
+        p: 1,
+      },
+      12_000,
+    );
+    const js = (res.json as { js?: Record<string, unknown> } | undefined)?.js;
+    const total = toFiniteNumber(js?.["total_items"]);
+    if (total !== undefined && total > 0) return total;
+    const rows = unwrapStalkerRows(res.json);
+    if (rows.length > 0) return rows.length;
+  } catch (err) {
+    if (err instanceof StalkerPortalError) throw err;
+  }
+
+  const allRes = await stalkerSessionRequest(
+    session,
+    { type: "itv", action: "get_all_channels" },
+    30_000,
+  );
+  return unwrapStalkerRows(allRes.json).length;
 }

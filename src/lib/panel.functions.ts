@@ -18,17 +18,20 @@ import {
   normalizeStalkerMacAddress,
   normalizeStalkerPlaybackCommand,
   normalizeStalkerPortalUrl,
+  packStalkerChannels,
+  probeStalkerChannelCount,
   resolveStalkerArtwork,
   resolveStalkerPlayableUrl,
   resolveStalkerPlaybackUrl,
   resolveStalkerStaticPlaybackUrl,
   stalkerSessionRequest,
   type StalkerChannelRow,
+  type StalkerCompactRow,
   type StalkerIdentityInput,
   type StalkerSessionState,
 } from "./stalker";
 
-export type { StalkerChannelRow, StalkerIdentityInput };
+export type { StalkerChannelRow, StalkerCompactRow, StalkerIdentityInput };
 
 async function withTimeout<T>(ms: number, fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
   const controller = new AbortController();
@@ -106,13 +109,6 @@ type XtreamStream = {
   category_ids?: number[];
 };
 
-function cleanAttr(v: string): string {
-  return v
-    .replace(/[\r\n]+/g, " ")
-    .replace(/"/g, "'")
-    .trim();
-}
-
 function buildXtreamChannels(
   server: string,
   username: string,
@@ -154,20 +150,40 @@ function buildXtreamChannels(
   return out;
 }
 
-function buildXtreamM3u(channels: ReturnType<typeof buildXtreamChannels>): string {
-  const lines = ["#EXTM3U"];
-  for (const ch of channels) {
-    const attrs = [
-      ch.tvgId ? `tvg-id="${cleanAttr(ch.tvgId)}"` : "",
-      ch.logo ? `tvg-logo="${cleanAttr(ch.logo)}"` : "",
-      ch.group ? `group-title="${cleanAttr(ch.group)}"` : "",
-    ]
-      .filter(Boolean)
-      .join(" ");
-    lines.push(`#EXTINF:-1${attrs ? " " + attrs : ""},${ch.name}`);
-    lines.push(ch.url);
+export type XtreamCompactRow = [
+  id: string,
+  name: string,
+  url: string,
+  groupIdx: number,
+  logo: string,
+  tvgId: string,
+];
+
+function packXtreamChannels(channels: ReturnType<typeof buildXtreamChannels>): {
+  groups: string[];
+  compactChannels: XtreamCompactRow[];
+} {
+  const groups: string[] = [];
+  const groupToIdx = new Map<string, number>();
+  const compactChannels: XtreamCompactRow[] = new Array(channels.length);
+
+  for (let i = 0; i < channels.length; i++) {
+    const ch = channels[i]!;
+    let groupIdx = -1;
+    if (ch.group) {
+      const existing = groupToIdx.get(ch.group);
+      if (existing !== undefined) {
+        groupIdx = existing;
+      } else {
+        groupIdx = groups.length;
+        groups.push(ch.group);
+        groupToIdx.set(ch.group, groupIdx);
+      }
+    }
+    compactChannels[i] = [ch.id, ch.name, ch.url, groupIdx, ch.logo ?? "", ch.tvgId ?? ""];
   }
-  return lines.join("\n") + "\n";
+
+  return { groups, compactChannels };
 }
 
 export const loginXtream = createServerFn({ method: "POST" })
@@ -223,10 +239,10 @@ export const loginXtream = createServerFn({ method: "POST" })
       throw new Error("No live streams found on this account.");
     }
 
-    // 4. Build structured channels + M3U and return
+    // 4. Pack channels compactly to avoid Cloud Run's 32 MB HTTP response cap
     const channels = buildXtreamChannels(server, username, password, streams, categoryMap);
-    const text = buildXtreamM3u(channels);
-    return { text, finalUrl: server, count: channels.length, channels };
+    const { groups, compactChannels } = packXtreamChannels(channels);
+    return { finalUrl: server, count: channels.length, groups, compactChannels };
   });
 
 export type XtreamAccountCheck = {
@@ -321,24 +337,6 @@ export const checkXtreamAccount = createServerFn({ method: "POST" })
 // Stalker Portal API — aligned with 4gray/iptvnator
 // ---------------------------------------------------------------------------
 
-function buildStalkerM3u(channels: StalkerChannelRow[]): string {
-  const lines = ["#EXTM3U"];
-  for (const ch of channels) {
-    if (!ch.url) continue;
-    const attrs = [
-      ch.tvgId ? `tvg-id="${cleanAttr(ch.tvgId)}"` : "",
-      ch.logo ? `tvg-logo="${cleanAttr(ch.logo)}"` : "",
-      ch.group ? `group-title="${cleanAttr(ch.group)}"` : "",
-    ]
-      .filter(Boolean)
-      .join(" ");
-    const name = ch.name.replace(/[\r\n]+/g, " ").trim() || "Unnamed channel";
-    lines.push(`#EXTINF:-1${attrs ? " " + attrs : ""},${name}`);
-    lines.push(ch.url);
-  }
-  return lines.join("\n") + "\n";
-}
-
 function clean(value: string | undefined | null): string {
   return typeof value === "string" ? value.trim() : "";
 }
@@ -416,14 +414,29 @@ export const loginStalker = createServerFn({ method: "POST" })
       throw new Error("Portal accepted the MAC address but returned no live channels.");
     }
 
-    const text = buildStalkerM3u(channels);
+    const { groups, compactChannels } = packStalkerChannels(channels);
     return {
-      text,
       finalUrl: session.endpoint,
       count: channels.length,
       token: session.token,
       isFullStalkerPortal: session.isFullStalkerPortal,
-      channels,
+      groups,
+      compactChannels,
+    };
+  });
+
+export const checkStalkerAccount = createServerFn({ method: "POST" })
+  .validator((data: { server: string; mac: string } & StalkerIdentityInput) =>
+    validateStalkerInput(data),
+  )
+  .handler(async ({ data }) => {
+    const session = await discoverAndAuthenticateStalker(data.server, data.mac, data);
+    const count = await probeStalkerChannelCount(session);
+    return {
+      ok: count > 0,
+      count,
+      finalUrl: session.endpoint,
+      isFullStalkerPortal: session.isFullStalkerPortal,
     };
   });
 

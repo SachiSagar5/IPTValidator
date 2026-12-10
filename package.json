@@ -48,6 +48,7 @@
     "@tanstack/react-router": "1.170.18",
     "@tanstack/react-start": "1.168.32",
     "@tanstack/router-plugin": "1.168.23",
+    "bgutils-js": "^4.0.3",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "cmdk": "^1.1.1",
@@ -56,6 +57,7 @@
     "embla-carousel-react": "^8.6.0",
     "hls.js": "^1.7.2",
     "input-otp": "^1.4.2",
+    "jsdom": "^31.0.1",
     "lucide-react": "^0.575.0",
     "mpegts.js": "^1.8.2",
     "react": "^19.2.0",
@@ -70,6 +72,7 @@
     "tw-animate-css": "^1.3.4",
     "vaul": "^1.1.2",
     "vite-tsconfig-paths": "^6.0.2",
+    "youtubei.js": "^18.3.0",
     "zod": "^3.25.76"
   },
   "devDependencies": {
