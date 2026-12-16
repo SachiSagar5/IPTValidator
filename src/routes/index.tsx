@@ -20,6 +20,7 @@ import {
   KeyRound,
   Link2,
   ListVideo,
+  Magnet,
   PlayCircle,
   Radio,
   Router,
@@ -34,6 +35,7 @@ import {
 
 import { ChannelPlayer, type StalkerProxyAuth } from "@/components/ChannelPlayer";
 import { PlaylistManager } from "@/components/PlaylistManager";
+import { TorrentPlayer } from "@/components/TorrentPlayer";
 import { VideoDownloader } from "@/components/VideoDownloader";
 import { VodSection } from "@/components/VodSection";
 import { Badge, Button, Input, Panel, Spinner, Textarea } from "@/components/ui/primitives";
@@ -210,7 +212,7 @@ function Dashboard() {
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [draftBusy, setDraftBusy] = useState(false);
   const [sourceTab, setSourceTab] = useState<
-    "m3u" | "xtream" | "stalker" | "auto" | "manage" | "downloader"
+    "m3u" | "xtream" | "stalker" | "auto" | "manage" | "downloader" | "torrent"
   >("m3u");
   const [autoDetectText, setAutoDetectText] = useState("");
   const [detectedList, setDetectedList] = useState<DetectedCredential[]>([]);
@@ -1431,14 +1433,18 @@ function Dashboard() {
                   ? "Manage loaded playlist"
                   : sourceTab === "downloader"
                     ? "Video downloader"
-                    : "Add sources"
+                    : sourceTab === "torrent"
+                      ? "Torrent video player"
+                      : "Add sources"
               }
               subtitle={
                 sourceTab === "manage"
                   ? "Modify groups, add or edit channel data, rename or merge categories, and generate your final M3U file."
                   : sourceTab === "downloader"
                     ? "Paste any video URL to view available resolutions and audio formats, then download directly."
-                    : "Import from M3U links, Xtream Codes, or Stalker Portal."
+                    : sourceTab === "torrent"
+                      ? "Add a torrent magnet link or .torrent file to list its video files and stream them directly in the player."
+                      : "Import from M3U links, Xtream Codes, or Stalker Portal."
               }
             >
               <div className="space-y-4">
@@ -1451,6 +1457,7 @@ function Dashboard() {
                       { key: "auto", label: "Auto Detect", Icon: Sparkles },
                       { key: "manage", label: "Manage Playlist", Icon: FolderKanban },
                       { key: "downloader", label: "Downloader", Icon: Download },
+                      { key: "torrent", label: "Torrent Player", Icon: Magnet },
                     ] as const
                   ).map((t) => (
                     <button
@@ -1961,24 +1968,31 @@ function Dashboard() {
                   <VideoDownloader onNotify={notify} />
                 </div>
 
-                {sources.length > 0 && sourceTab !== "manage" && sourceTab !== "downloader" && (
-                  <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border">
-                    {sources.map((s) => (
-                      <li
-                        key={s.id}
-                        className="flex items-center justify-between gap-3 px-3 py-2 text-xs"
-                      >
-                        <span className="truncate font-mono">{s.label}</span>
-                        <span className="flex shrink-0 items-center gap-2">
-                          <Badge tone="accent">{s.channels} channels</Badge>
-                          {s.errors > 0 && (
-                            <Badge tone="danger">{s.note ?? `${s.errors} errors`}</Badge>
-                          )}
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                )}
+                <div className={sourceTab === "torrent" ? "" : "hidden"}>
+                  <TorrentPlayer onNotify={notify} />
+                </div>
+
+                {sources.length > 0 &&
+                  sourceTab !== "manage" &&
+                  sourceTab !== "downloader" &&
+                  sourceTab !== "torrent" && (
+                    <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border">
+                      {sources.map((s) => (
+                        <li
+                          key={s.id}
+                          className="flex items-center justify-between gap-3 px-3 py-2 text-xs"
+                        >
+                          <span className="truncate font-mono">{s.label}</span>
+                          <span className="flex shrink-0 items-center gap-2">
+                            <Badge tone="accent">{s.channels} channels</Badge>
+                            {s.errors > 0 && (
+                              <Badge tone="danger">{s.note ?? `${s.errors} errors`}</Badge>
+                            )}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
               </div>
             </Panel>
           </div>
