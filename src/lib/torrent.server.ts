@@ -25,7 +25,9 @@ import {
   type ParsedTorrentMetadata,
 } from "./torrent.edge";
 import type {
+  TorrentAudioTrack,
   TorrentFileInfo,
+  TorrentMediaProbe,
   TorrentRuntimeMode,
   TorrentSessionSnapshot,
   TorrentSessionStatus,
@@ -1915,17 +1917,21 @@ async function startEphemeralFileBridge(
   };
 }
 
-export type TorrentMediaProbe = {
-  durationSec: number | null;
-  videoCodec: string | null;
-  audioCodec: string | null;
-  width: number | null;
-  height: number | null;
+export type { TorrentAudioTrack, TorrentMediaProbe };
+
+const EMPTY_MEDIA_PROBE: TorrentMediaProbe = {
+  durationSec: null,
+  videoCodec: null,
+  audioCodec: null,
+  width: null,
+  height: null,
+  audioTracks: [],
 };
 
 /**
- * Probes exact duration & codecs of a torrent video file via ffprobe over the ephemeral
- * loopback Range bridge so remuxed/transcoded streams still display full seek timelines.
+ * Probes exact duration, codecs, and all audio streams of a torrent video file via ffprobe
+ * over the ephemeral loopback Range bridge so remuxed/transcoded streams still display full
+ * seek timelines and allow multi-audio track selection.
  */
 export async function probeTorrentFileMedia(
   session: TorrentSession,
@@ -1934,7 +1940,7 @@ export async function probeTorrentFileMedia(
 ): Promise<TorrentMediaProbe> {
   const deps = await loadNodeTorrentDeps();
   if (!deps || !(await isTorrentTranscodeAvailable())) {
-    return { durationSec: null, videoCodec: null, audioCodec: null, width: null, height: null };
+    return EMPTY_MEDIA_PROBE;
   }
 
   const bridge = await startEphemeralFileBridge(deps, session, file);
@@ -1950,9 +1956,9 @@ export async function probeTorrentFileMedia(
           "-show_format",
           "-show_streams",
           "-analyzeduration",
-          "1500000",
+          "2000000",
           "-probesize",
-          "1500000",
+          "2000000",
           bridge.inputUrl,
         ],
         { shell: false, stdio: ["ignore", "pipe", "ignore"] },
@@ -1980,7 +1986,7 @@ export async function probeTorrentFileMedia(
       signal?.addEventListener("abort", onAbort, { once: true });
 
       child.stdout?.on("data", (chunk: Buffer) => {
-        if (out.length < 128 * 1024) out += chunk.toString("utf8");
+        if (out.length < 256 * 1024) out += chunk.toString("utf8");
       });
       child.on("error", () => {
         clearTimeout(timer);
@@ -1995,7 +2001,7 @@ export async function probeTorrentFileMedia(
     });
 
     if (!stdout.trim()) {
-      return { durationSec: null, videoCodec: null, audioCodec: null, width: null, height: null };
+      return EMPTY_MEDIA_PROBE;
     }
     const parsed = JSON.parse(stdout) as {
       format?: { duration?: string };
@@ -2004,20 +2010,38 @@ export async function probeTorrentFileMedia(
         codec_name?: string;
         width?: number;
         height?: number;
+        channels?: number;
+        disposition?: { default?: number };
+        tags?: Record<string, string>;
       }>;
     };
     const durNum = Number(parsed.format?.duration);
     const vStream = parsed.streams?.find((s) => s.codec_type === "video");
-    const aStream = parsed.streams?.find((s) => s.codec_type === "audio");
+    const audioStreams = parsed.streams?.filter((s) => s.codec_type === "audio") ?? [];
+    const audioTracks: TorrentAudioTrack[] = audioStreams.map((s, audioIdx) => {
+      const tags = s.tags ?? {};
+      const langRaw = (tags["language"] ?? tags["LANGUAGE"] ?? "").trim();
+      const titleRaw = (tags["title"] ?? tags["TITLE"] ?? "").trim();
+      return {
+        index: audioIdx,
+        codec: s.codec_name ?? null,
+        language: langRaw && langRaw.toLowerCase() !== "und" ? langRaw : null,
+        title: titleRaw || null,
+        channels: typeof s.channels === "number" && s.channels > 0 ? s.channels : null,
+        isDefault: Boolean(s.disposition?.default === 1),
+      };
+    });
+    const firstAudio = audioStreams[0];
     return {
       durationSec: Number.isFinite(durNum) && durNum > 0 ? durNum : null,
       videoCodec: vStream?.codec_name ?? null,
-      audioCodec: aStream?.codec_name ?? null,
+      audioCodec: firstAudio?.codec_name ?? null,
       width: typeof vStream?.width === "number" ? vStream.width : null,
       height: typeof vStream?.height === "number" ? vStream.height : null,
+      audioTracks,
     };
   } catch {
-    return { durationSec: null, videoCodec: null, audioCodec: null, width: null, height: null };
+    return EMPTY_MEDIA_PROBE;
   } finally {
     bridge.close();
   }
@@ -2029,6 +2053,7 @@ export async function createTorrentTranscodeStream(
   signal?: AbortSignal,
   mode: "remux" | "transcode" = "transcode",
   startSeconds = 0,
+  audioIndex = 0,
 ): Promise<ReadableStream<Uint8Array>> {
   const deps = await loadNodeTorrentDeps();
   if (!deps || !(await isTorrentTranscodeAvailable())) {
@@ -2041,10 +2066,12 @@ export async function createTorrentTranscodeStream(
     Number.isFinite(startSeconds) && startSeconds > 0 && startSeconds < 86_400
       ? Math.floor(startSeconds * 100) / 100
       : 0;
+  const safeAudioIndex =
+    Number.isInteger(audioIndex) && audioIndex >= 0 && audioIndex < 64 ? audioIndex : 0;
   const seekArgs = safeStart > 0 ? ["-ss", String(safeStart)] : [];
 
   // "remux" copies the video stream directly (0% video CPU, <300ms startup) while converting
-  // incompatible audio (AC3/EAC3/DTS) to browser-universal stereo AAC.
+  // the chosen audio track (0:a:<index>) to browser-universal stereo AAC.
   const videoArgs =
     mode === "remux"
       ? ["-c:v", "copy"]
@@ -2079,7 +2106,7 @@ export async function createTorrentTranscodeStream(
       "-map",
       "0:v:0",
       "-map",
-      "0:a:0?",
+      `0:a:${safeAudioIndex}?`,
       ...videoArgs,
       "-c:a",
       "aac",

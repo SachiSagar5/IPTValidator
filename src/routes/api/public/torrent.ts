@@ -199,6 +199,8 @@ async function handleGetOrHead(request: Request, isHead: boolean): Promise<Respo
     const startSecRaw = Number(reqUrl.searchParams.get("start") ?? "0");
     const startSec =
       Number.isFinite(startSecRaw) && startSecRaw > 0 && startSecRaw < 86_400 ? startSecRaw : 0;
+    const audioParam = reqUrl.searchParams.get("audio")?.trim() ?? "";
+    const audioIndex = /^\d+$/.test(audioParam) ? Math.min(63, Number(audioParam)) : 0;
     try {
       const stream = await createTorrentTranscodeStream(
         session,
@@ -206,6 +208,7 @@ async function handleGetOrHead(request: Request, isHead: boolean): Promise<Respo
         request.signal,
         wantRemux ? "remux" : "transcode",
         startSec,
+        audioIndex,
       );
       return new Response(stream, {
         status: 200,

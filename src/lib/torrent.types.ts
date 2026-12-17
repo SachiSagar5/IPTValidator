@@ -90,12 +90,37 @@ export type ParsedMagnetUri = {
 
 export type TorrentStreamMode = "direct" | "remux" | "transcode";
 
+export type TorrentAudioTrack = {
+  /** Zero-based index among embedded audio streams (passed as &audio=<index>). */
+  index: number;
+  /** Audio codec (e.g., "aac", "ac3", "eac3", "dts", "opus"). */
+  codec: string | null;
+  /** ISO language code from container metadata (e.g., "eng", "hin", "jpn"). */
+  language: string | null;
+  /** Track title from container metadata (e.g., "Hindi 5.1", "Director Commentary"). */
+  title: string | null;
+  /** Number of audio channels (e.g., 2, 6). */
+  channels: number | null;
+  /** Whether the container marks this stream as default. */
+  isDefault: boolean;
+};
+
+export type TorrentMediaProbe = {
+  durationSec: number | null;
+  videoCodec: string | null;
+  audioCodec: string | null;
+  width: number | null;
+  height: number | null;
+  audioTracks: TorrentAudioTrack[];
+};
+
 export function buildTorrentStreamUrl(
   infoHash: string,
   fileIndex: number,
   options?: {
     mode?: TorrentStreamMode;
     startSec?: number;
+    audioIndex?: number;
     download?: boolean;
     sub?: boolean;
     probe?: boolean;
@@ -109,6 +134,9 @@ export function buildTorrentStreamUrl(
   if (options?.mode === "transcode") params.set("transcode", "1");
   if (options?.startSec && options.startSec > 0) {
     params.set("start", String(Math.floor(options.startSec)));
+  }
+  if (options?.audioIndex !== undefined && options.audioIndex >= 0) {
+    params.set("audio", String(options.audioIndex));
   }
   if (options?.download) params.set("download", "1");
   if (options?.sub) params.set("sub", "1");

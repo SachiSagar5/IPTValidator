@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AudioLines,
+  Check,
   ChevronLeft,
   ChevronRight,
   CircleAlert,
@@ -14,6 +16,7 @@ import {
   RefreshCw,
   RotateCcw,
   RotateCw,
+  Scaling,
   Subtitles,
   Volume2,
   VolumeX,
@@ -24,7 +27,9 @@ import {
 import { Button, Spinner } from "@/components/ui/primitives";
 import {
   buildTorrentStreamUrl,
+  type TorrentAudioTrack,
   type TorrentFileInfo,
+  type TorrentMediaProbe,
   type TorrentSessionSnapshot,
   type TorrentStreamMode,
 } from "@/lib/torrent.types";
@@ -65,6 +70,83 @@ function cleanDisplayTitle(filename: string): string {
 
 const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
 
+type VideoScreenMode = "fit" | "fill" | "stretch";
+
+const SCREEN_MODE_OPTIONS: ReadonlyArray<{
+  id: VideoScreenMode;
+  label: string;
+  hint: string;
+  objectClass: string;
+}> = [
+  { id: "fit", label: "Fit", hint: "Original aspect ratio", objectClass: "object-contain" },
+  { id: "fill", label: "Fill", hint: "Zoom to fill screen", objectClass: "object-cover" },
+  { id: "stretch", label: "Stretch", hint: "Stretch to full frame", objectClass: "object-fill" },
+];
+
+const ISO_LANG_FALLBACK: Record<string, string> = {
+  fre: "French",
+  fra: "French",
+  ger: "German",
+  deu: "German",
+  dut: "Dutch",
+  nld: "Dutch",
+  chi: "Chinese",
+  zho: "Chinese",
+  rum: "Romanian",
+  ron: "Romanian",
+  cze: "Czech",
+  ces: "Czech",
+  gre: "Greek",
+  ell: "Greek",
+  per: "Persian",
+  fas: "Persian",
+};
+
+function formatLanguageCode(code: string | null): string | null {
+  if (!code) return null;
+  const clean = code.trim().toLowerCase();
+  if (!clean || clean === "und") return null;
+  if (ISO_LANG_FALLBACK[clean]) return ISO_LANG_FALLBACK[clean];
+  try {
+    const dn = new Intl.DisplayNames(["en"], { type: "language" });
+    const resolved = dn.of(clean);
+    if (resolved && resolved.toLowerCase() !== clean) return resolved;
+  } catch {
+    // ignore unsupported locale tag
+  }
+  return clean.toUpperCase();
+}
+
+function formatAudioChannels(ch: number | null): string | null {
+  if (!ch || ch <= 0) return null;
+  if (ch === 1) return "Mono";
+  if (ch === 2) return "2.0";
+  if (ch === 6) return "5.1";
+  if (ch === 8) return "7.1";
+  return `${ch}ch`;
+}
+
+function formatAudioTrackLabel(track: TorrentAudioTrack): string {
+  const lang = formatLanguageCode(track.language);
+  const title = track.title?.trim() || null;
+  if (lang && title) {
+    return title.toLowerCase().includes(lang.toLowerCase()) ? title : `${lang} — ${title}`;
+  }
+  if (lang) return lang;
+  if (title) return title;
+  return `Audio Track ${track.index + 1}`;
+}
+
+type BrowserAudioTrack = {
+  label?: string;
+  language?: string;
+  enabled: boolean;
+};
+
+type VideoWithAudioTracks = HTMLVideoElement & {
+  audioTracks?: ArrayLike<BrowserAudioTrack>;
+};
+
 export function TorrentVideoPlayer({
   session,
   activeFile,
@@ -92,9 +174,15 @@ export function TorrentVideoPlayer({
   const videoRef = useRef<HTMLVideoElement>(null);
   const seekBarRef = useRef<HTMLDivElement>(null);
   const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const osdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingDirectSeekRef = useRef<number | null>(null);
 
   const [seekOffset, setSeekOffset] = useState(0);
   const [probedDuration, setProbedDuration] = useState<number | null>(null);
+  const [audioTracks, setAudioTracks] = useState<TorrentAudioTrack[]>([]);
+  const [selectedAudioIndex, setSelectedAudioIndex] = useState(0);
+  const [probeCompleted, setProbeCompleted] = useState(false);
+  const [directMetaLoaded, setDirectMetaLoaded] = useState(false);
   const [rawCurrentTime, setRawCurrentTime] = useState(0);
   const [rawDuration, setRawDuration] = useState(0);
   const [bufferedEnd, setBufferedEnd] = useState(0);
@@ -107,10 +195,14 @@ export function TorrentVideoPlayer({
   const [volume, setVolume] = useState(1);
   const [muted, setMuted] = useState(false);
   const [playbackRate, setPlaybackRate] = useState<number>(1);
+  const [screenMode, setScreenMode] = useState<VideoScreenMode>("fit");
+  const [osdMessage, setOsdMessage] = useState<string | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [audioMenuOpen, setAudioMenuOpen] = useState(false);
   const [subMenuOpen, setSubMenuOpen] = useState(false);
+  const [screenMenuOpen, setScreenMenuOpen] = useState(false);
   const [speedMenuOpen, setSpeedMenuOpen] = useState(false);
   const [activeSubIndex, setActiveSubIndex] = useState<number | null>(null);
   const [hoverTime, setHoverTime] = useState<{ pct: number; sec: number } | null>(null);
@@ -126,10 +218,28 @@ export function TorrentVideoPlayer({
     [videoFiles, activeFile.index],
   );
 
+  const flashOsd = useCallback((msg: string) => {
+    setOsdMessage(msg);
+    if (osdTimerRef.current) clearTimeout(osdTimerRef.current);
+    osdTimerRef.current = setTimeout(() => setOsdMessage(null), 1_400);
+  }, []);
+
+  const closeAllMenus = useCallback(() => {
+    setAudioMenuOpen(false);
+    setSubMenuOpen(false);
+    setScreenMenuOpen(false);
+    setSpeedMenuOpen(false);
+  }, []);
+
   // Reset per-file playback state whenever the active file changes
   useEffect(() => {
+    pendingDirectSeekRef.current = null;
     setSeekOffset(0);
     setProbedDuration(null);
+    setAudioTracks([]);
+    setSelectedAudioIndex(0);
+    setProbeCompleted(false);
+    setDirectMetaLoaded(false);
     setRawCurrentTime(0);
     setRawDuration(0);
     setBufferedEnd(0);
@@ -139,9 +249,8 @@ export function TorrentVideoPlayer({
     setAutoplayBlocked(false);
     setPlayerError(null);
     setActiveSubIndex(null);
-    setSubMenuOpen(false);
-    setSpeedMenuOpen(false);
-  }, [session.infoHash, activeFile.index]);
+    closeAllMenus();
+  }, [session.infoHash, activeFile.index, closeAllMenus]);
 
   // Reset error & buffering when stream mode or reloadKey changes
   useEffect(() => {
@@ -156,9 +265,12 @@ export function TorrentVideoPlayer({
     }
   }, [streamMode, reloadKey]);
 
-  // Probe duration via ffprobe when in remux/transcode mode so timeline & seeking work!
+  // Probe duration & all embedded audio tracks via ffprobe.
+  // Runs immediately in remux/transcode mode, or right after container metadata loads in Direct mode
+  // (reading cached header bytes with zero startup impact!).
   useEffect(() => {
-    if (!isServerStream || probedDuration !== null || !session.transcodeAvailable) return;
+    if (!session.transcodeAvailable || probeCompleted) return;
+    if (!isServerStream && !directMetaLoaded) return;
     const ac = new AbortController();
     void (async () => {
       try {
@@ -167,10 +279,14 @@ export function TorrentVideoPlayer({
           { signal: ac.signal, cache: "no-store" },
         );
         if (!res.ok) return;
-        const data = (await res.json()) as { durationSec?: number | null };
+        const data = (await res.json()) as Partial<TorrentMediaProbe>;
         if (typeof data.durationSec === "number" && data.durationSec > 0) {
           setProbedDuration(data.durationSec);
         }
+        if (Array.isArray(data.audioTracks) && data.audioTracks.length > 0) {
+          setAudioTracks(data.audioTracks);
+        }
+        setProbeCompleted(true);
       } catch {
         // ignore probe abort/error
       }
@@ -178,7 +294,8 @@ export function TorrentVideoPlayer({
     return () => ac.abort();
   }, [
     isServerStream,
-    probedDuration,
+    directMetaLoaded,
+    probeCompleted,
     session.infoHash,
     session.transcodeAvailable,
     activeFile.index,
@@ -192,7 +309,15 @@ export function TorrentVideoPlayer({
     }
     const timer = setTimeout(() => setSlowBuffer(true), 10_000);
     return () => clearTimeout(timer);
-  }, [isBuffering, playerError, autoplayBlocked, streamMode, reloadKey, seekOffset]);
+  }, [
+    isBuffering,
+    playerError,
+    autoplayBlocked,
+    streamMode,
+    reloadKey,
+    seekOffset,
+    selectedAudioIndex,
+  ]);
 
   // Track fullscreen state
   useEffect(() => {
@@ -204,25 +329,22 @@ export function TorrentVideoPlayer({
   }, []);
 
   // Auto-hide controls after 3s of mouse inactivity while playing
+  const anyMenuOpen = drawerOpen || audioMenuOpen || subMenuOpen || screenMenuOpen || speedMenuOpen;
+
   const bumpControls = useCallback(() => {
     setControlsVisible(true);
     if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
     hideTimerRef.current = setTimeout(() => {
-      if (
-        videoRef.current &&
-        !videoRef.current.paused &&
-        !drawerOpen &&
-        !subMenuOpen &&
-        !speedMenuOpen
-      ) {
+      if (videoRef.current && !videoRef.current.paused && !anyMenuOpen) {
         setControlsVisible(false);
       }
     }, 3_000);
-  }, [drawerOpen, subMenuOpen, speedMenuOpen]);
+  }, [anyMenuOpen]);
 
   useEffect(() => {
     return () => {
       if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
+      if (osdTimerRef.current) clearTimeout(osdTimerRef.current);
     };
   }, []);
 
@@ -231,8 +353,16 @@ export function TorrentVideoPlayer({
       buildTorrentStreamUrl(session.infoHash, activeFile.index, {
         mode: streamMode,
         ...(isServerStream && seekOffset > 0 ? { startSec: seekOffset } : {}),
+        ...(isServerStream ? { audioIndex: selectedAudioIndex } : {}),
       }),
-    [session.infoHash, activeFile.index, streamMode, isServerStream, seekOffset],
+    [
+      session.infoHash,
+      activeFile.index,
+      streamMode,
+      isServerStream,
+      seekOffset,
+      selectedAudioIndex,
+    ],
   );
 
   // Sync playbackRate & volume to the <video> element
@@ -245,6 +375,7 @@ export function TorrentVideoPlayer({
   }, [volume, muted, playbackRate, videoSrc, reloadKey]);
 
   const togglePlay = useCallback(() => {
+    closeAllMenus();
     const v = videoRef.current;
     if (!v) return;
     setAutoplayBlocked(false);
@@ -256,7 +387,7 @@ export function TorrentVideoPlayer({
       v.pause();
     }
     bumpControls();
-  }, [bumpControls]);
+  }, [bumpControls, closeAllMenus]);
 
   const seekTo = useCallback(
     (targetSeconds: number) => {
@@ -308,6 +439,73 @@ export function TorrentVideoPlayer({
     }
   }, []);
 
+  const selectScreenMode = useCallback(
+    (nextMode: VideoScreenMode) => {
+      setScreenMode(nextMode);
+      setScreenMenuOpen(false);
+      const opt = SCREEN_MODE_OPTIONS.find((o) => o.id === nextMode);
+      if (opt) flashOsd(`Screen: ${opt.label}`);
+      bumpControls();
+    },
+    [bumpControls, flashOsd],
+  );
+
+  const cycleScreenMode = useCallback(() => {
+    const idx = SCREEN_MODE_OPTIONS.findIndex((o) => o.id === screenMode);
+    const next = SCREEN_MODE_OPTIONS[(idx + 1) % SCREEN_MODE_OPTIONS.length];
+    if (next) selectScreenMode(next.id);
+  }, [screenMode, selectScreenMode]);
+
+  const selectAudioTrack = useCallback(
+    (track: TorrentAudioTrack) => {
+      setAudioMenuOpen(false);
+      setSelectedAudioIndex(track.index);
+      flashOsd(`Audio: ${formatAudioTrackLabel(track)}`);
+
+      const nativeTracks = (videoRef.current as VideoWithAudioTracks | null)?.audioTracks;
+      if (streamMode === "direct" && nativeTracks && nativeTracks.length > 1) {
+        for (let i = 0; i < nativeTracks.length; i++) {
+          const item = nativeTracks[i];
+          if (item) item.enabled = i === track.index;
+        }
+        bumpControls();
+        return;
+      }
+
+      const resumeAt = Math.floor(effectiveCurrentTime);
+      setSeekOffset(resumeAt);
+      setRawCurrentTime(0);
+      setBufferedEnd(0);
+      setIsBuffering(true);
+      if (streamMode === "direct" && session.transcodeAvailable) {
+        onChangeMode("remux");
+      }
+      bumpControls();
+    },
+    [
+      streamMode,
+      effectiveCurrentTime,
+      session.transcodeAvailable,
+      onChangeMode,
+      flashOsd,
+      bumpControls,
+    ],
+  );
+
+  const handleModeSwitch = useCallback(
+    (nextMode: TorrentStreamMode) => {
+      const resumeAt = Math.floor(effectiveCurrentTime);
+      if (nextMode === "direct") {
+        pendingDirectSeekRef.current = resumeAt > 1 ? resumeAt : null;
+      } else if (resumeAt > 0) {
+        pendingDirectSeekRef.current = null;
+        setSeekOffset(resumeAt);
+      }
+      onChangeMode(nextMode);
+    },
+    [effectiveCurrentTime, onChangeMode],
+  );
+
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLDivElement>) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
@@ -352,11 +550,16 @@ export function TorrentVideoPlayer({
           e.preventDefault();
           toggleFullscreen();
           break;
+        case "a":
+        case "A":
+          e.preventDefault();
+          cycleScreenMode();
+          break;
         default:
           break;
       }
     },
-    [togglePlay, skipBy, toggleFullscreen, bumpControls],
+    [togglePlay, skipBy, toggleFullscreen, cycleScreenMode, bumpControls],
   );
 
   const handleSeekBarClick = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -385,7 +588,14 @@ export function TorrentVideoPlayer({
       ? (subtitleFiles.find((s) => s.index === activeSubIndex) ?? null)
       : null;
 
-  const showOverlay = controlsVisible || !isPlaying || drawerOpen || subMenuOpen || speedMenuOpen;
+  const activeScreenOption = SCREEN_MODE_OPTIONS.find((o) => o.id === screenMode) ?? {
+    id: "fit" as const,
+    label: "Fit",
+    hint: "Original aspect ratio",
+    objectClass: "object-contain",
+  };
+
+  const showOverlay = controlsVisible || !isPlaying || anyMenuOpen;
 
   return (
     <div className="space-y-2">
@@ -464,7 +674,7 @@ export function TorrentVideoPlayer({
                 <button
                   key={opt.id}
                   type="button"
-                  onClick={() => onChangeMode(opt.id)}
+                  onClick={() => handleModeSwitch(opt.id)}
                   className={cn(
                     "rounded px-2 py-0.5 font-medium whitespace-nowrap transition-colors",
                     streamMode === opt.id
@@ -502,7 +712,7 @@ export function TorrentVideoPlayer({
         onKeyDown={handleKeyDown}
         onMouseMove={bumpControls}
         onMouseLeave={() => {
-          if (isPlaying && !drawerOpen && !subMenuOpen && !speedMenuOpen) {
+          if (isPlaying && !anyMenuOpen) {
             setControlsVisible(false);
           }
         }}
@@ -513,13 +723,13 @@ export function TorrentVideoPlayer({
       >
         <video
           ref={videoRef}
-          key={`${session.infoHash}-${activeFile.index}-${streamMode}-${seekOffset}-${reloadKey}`}
+          key={`${session.infoHash}-${activeFile.index}-${streamMode}-${seekOffset}-${selectedAudioIndex}-${reloadKey}`}
           src={videoSrc}
           autoPlay
           playsInline
           preload="auto"
           crossOrigin="anonymous"
-          className="h-full w-full cursor-pointer object-contain"
+          className={cn("h-full w-full cursor-pointer", activeScreenOption.objectClass)}
           onClick={togglePlay}
           onDoubleClick={toggleFullscreen}
           onLoadStart={() => {
@@ -527,9 +737,32 @@ export function TorrentVideoPlayer({
             setPlayerError(null);
           }}
           onLoadedMetadata={(e) => {
-            const v = e.currentTarget;
+            const v = e.currentTarget as VideoWithAudioTracks;
             if (Number.isFinite(v.duration) && v.duration > 0) {
               setRawDuration(v.duration);
+            }
+            if (streamMode === "direct") {
+              setDirectMetaLoaded(true);
+              if (pendingDirectSeekRef.current !== null && pendingDirectSeekRef.current > 0) {
+                v.currentTime = pendingDirectSeekRef.current;
+                pendingDirectSeekRef.current = null;
+              }
+            }
+            if (audioTracks.length === 0 && v.audioTracks && v.audioTracks.length > 0) {
+              const nativeList: TorrentAudioTrack[] = [];
+              for (let i = 0; i < v.audioTracks.length; i++) {
+                const t = v.audioTracks[i];
+                if (!t) continue;
+                nativeList.push({
+                  index: i,
+                  codec: null,
+                  language: t.language || null,
+                  title: t.label || null,
+                  channels: null,
+                  isDefault: t.enabled,
+                });
+              }
+              setAudioTracks(nativeList);
             }
           }}
           onDurationChange={(e) => {
@@ -586,7 +819,7 @@ export function TorrentVideoPlayer({
           }}
           onError={() => {
             if (streamMode === "direct" && session.transcodeAvailable) {
-              onChangeMode("remux");
+              handleModeSwitch("remux");
               return;
             }
             setIsBuffering(false);
@@ -681,6 +914,13 @@ export function TorrentVideoPlayer({
                 );
               })}
             </div>
+          </div>
+        )}
+
+        {/* Transient OSD Toast (e.g. "Screen: Fill", "Audio: Hindi") */}
+        {osdMessage && (
+          <div className="pointer-events-none absolute top-14 left-1/2 z-30 -translate-x-1/2 rounded-md border border-white/15 bg-black/80 px-3 py-1 text-xs font-medium text-white shadow-lg">
+            {osdMessage}
           </div>
         )}
 
@@ -897,15 +1137,83 @@ export function TorrentVideoPlayer({
 
             {/* Right Utility Controls */}
             <div className="relative flex items-center gap-1">
+              {/* Multiple Audio Track Selector */}
+              {audioTracks.length > 0 && (
+                <div className="relative">
+                  <button
+                    type="button"
+                    aria-label="Audio tracks"
+                    title="Select audio track"
+                    onClick={() => {
+                      const next = !audioMenuOpen;
+                      closeAllMenus();
+                      setAudioMenuOpen(next);
+                      bumpControls();
+                    }}
+                    className={cn(
+                      "inline-flex h-8 items-center gap-1 rounded-md px-2 text-xs transition-colors hover:bg-white/15",
+                      audioTracks.length > 1 || selectedAudioIndex > 0
+                        ? "text-sky-400"
+                        : "text-white/85",
+                    )}
+                  >
+                    <AudioLines className="size-4" />
+                    <span className="hidden sm:inline">
+                      {audioTracks.length > 1 ? `Audio (${audioTracks.length})` : "Audio"}
+                    </span>
+                  </button>
+                  {audioMenuOpen && (
+                    <div className="absolute right-0 bottom-10 z-30 w-64 overflow-hidden rounded-md border border-white/15 bg-black/95 py-1 text-xs shadow-xl">
+                      <div className="border-b border-white/10 px-3 py-1.5 text-[10px] font-semibold tracking-wider text-white/55 uppercase">
+                        Audio Tracks
+                      </div>
+                      {audioTracks.map((track) => {
+                        const selected = selectedAudioIndex === track.index;
+                        const chLabel = formatAudioChannels(track.channels);
+                        const metaParts = [
+                          track.codec ? track.codec.toUpperCase() : null,
+                          chLabel,
+                          track.isDefault ? "Default" : null,
+                        ].filter(Boolean);
+                        return (
+                          <button
+                            key={track.index}
+                            type="button"
+                            onClick={() => selectAudioTrack(track)}
+                            className={cn(
+                              "flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-white/10",
+                              selected ? "text-sky-400" : "text-white/85",
+                            )}
+                          >
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate font-medium">{formatAudioTrackLabel(track)}</p>
+                              {metaParts.length > 0 && (
+                                <p className="font-mono text-[10px] text-white/55 tabular-nums">
+                                  {metaParts.join(" · ")}
+                                </p>
+                              )}
+                            </div>
+                            {selected && <Check className="size-3.5 shrink-0 text-sky-400" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Subtitles Selector (on-demand so subtitles never slow initial video startup) */}
               {subtitleFiles.length > 0 && (
                 <div className="relative">
                   <button
                     type="button"
                     aria-label="Subtitles"
+                    title="Subtitles"
                     onClick={() => {
-                      setSubMenuOpen((o) => !o);
-                      setSpeedMenuOpen(false);
+                      const next = !subMenuOpen;
+                      closeAllMenus();
+                      setSubMenuOpen(next);
+                      bumpControls();
                     }}
                     className={cn(
                       "inline-flex h-8 items-center gap-1 rounded-md px-2 text-xs transition-colors hover:bg-white/15",
@@ -928,6 +1236,7 @@ export function TorrentVideoPlayer({
                         )}
                       >
                         <span>Off</span>
+                        {activeSubIndex === null && <Check className="size-3.5 text-sky-400" />}
                       </button>
                       {subtitleFiles.map((sub) => (
                         <button
@@ -938,13 +1247,16 @@ export function TorrentVideoPlayer({
                             setSubMenuOpen(false);
                           }}
                           className={cn(
-                            "flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-white/10",
+                            "flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left hover:bg-white/10",
                             activeSubIndex === sub.index
                               ? "font-semibold text-sky-400"
                               : "text-white/85",
                           )}
                         >
                           <span className="truncate">{sub.name}</span>
+                          {activeSubIndex === sub.index && (
+                            <Check className="size-3.5 shrink-0 text-sky-400" />
+                          )}
                         </button>
                       ))}
                     </div>
@@ -952,14 +1264,65 @@ export function TorrentVideoPlayer({
                 </div>
               )}
 
+              {/* Screen Fit / Fill / Stretch Mode */}
+              <div className="relative">
+                <button
+                  type="button"
+                  aria-label={`Screen mode: ${activeScreenOption.label}`}
+                  title={`Screen: ${activeScreenOption.label} (A)`}
+                  onClick={() => {
+                    const next = !screenMenuOpen;
+                    closeAllMenus();
+                    setScreenMenuOpen(next);
+                    bumpControls();
+                  }}
+                  className={cn(
+                    "inline-flex h-8 items-center gap-1 rounded-md px-2 text-xs transition-colors hover:bg-white/15",
+                    screenMode !== "fit" ? "text-sky-400" : "text-white/90",
+                  )}
+                >
+                  <Scaling className="size-4" />
+                  <span>{activeScreenOption.label}</span>
+                </button>
+                {screenMenuOpen && (
+                  <div className="absolute right-0 bottom-10 z-30 w-52 overflow-hidden rounded-md border border-white/15 bg-black/95 py-1 text-xs shadow-xl">
+                    <div className="border-b border-white/10 px-3 py-1.5 text-[10px] font-semibold tracking-wider text-white/55 uppercase">
+                      Screen Scaling (A)
+                    </div>
+                    {SCREEN_MODE_OPTIONS.map((opt) => {
+                      const selected = screenMode === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => selectScreenMode(opt.id)}
+                          className={cn(
+                            "flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-white/10",
+                            selected ? "text-sky-400" : "text-white/85",
+                          )}
+                        >
+                          <div className="min-w-0">
+                            <p className="font-medium">{opt.label}</p>
+                            <p className="text-[10px] text-white/55">{opt.hint}</p>
+                          </div>
+                          {selected && <Check className="size-3.5 shrink-0 text-sky-400" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
               {/* Playback Speed */}
               <div className="relative">
                 <button
                   type="button"
                   aria-label="Playback speed"
                   onClick={() => {
-                    setSpeedMenuOpen((o) => !o);
-                    setSubMenuOpen(false);
+                    const next = !speedMenuOpen;
+                    closeAllMenus();
+                    setSpeedMenuOpen(next);
+                    bumpControls();
                   }}
                   className="inline-flex h-8 items-center rounded-md px-2 font-mono text-xs text-white/90 tabular-nums transition-colors hover:bg-white/15"
                 >
